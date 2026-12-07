@@ -12,6 +12,9 @@ import java.util.regex.Pattern;
  */
 public final class MapIds {
 
+    /** The map id used before an admin names one. */
+    public static final String DEFAULT_MAP_ID = "default";
+
     private static final Pattern VALID = Pattern.compile("[a-z0-9][a-z0-9._-]*");
 
     private MapIds() {

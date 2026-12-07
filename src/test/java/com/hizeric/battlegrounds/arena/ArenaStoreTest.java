@@ -1,0 +1,84 @@
+package com.hizeric.battlegrounds.arena;
+
+import org.bukkit.Location;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockbukkit.mockbukkit.MockBukkit;
+import org.mockbukkit.mockbukkit.ServerMock;
+import org.mockbukkit.mockbukkit.world.WorldMock;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class ArenaStoreTest {
+
+    private ServerMock server;
+    private JavaPlugin plugin;
+
+    @TempDir
+    Path tempDir;
+
+    @BeforeEach
+    void setUp() {
+        server = MockBukkit.mock();
+        plugin = MockBukkit.createMockPlugin();
+    }
+
+    @AfterEach
+    void tearDown() {
+        MockBukkit.unmock();
+    }
+
+    @Test
+    void roundTripsMapsActiveIdAndSpawn() {
+        WorldMock world = server.addSimpleWorld("arena");
+        ArenaStore store = new ArenaStore(plugin, tempDir.toFile());
+        store.load();
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(15, 70, 15));
+        store.setSpawn("default", new Location(world, 8, 65, 8, 90f, 0f));
+        assertTrue(store.save());
+
+        ArenaStore reloaded = new ArenaStore(plugin, tempDir.toFile());
+        reloaded.load();
+
+        assertEquals("default", reloaded.activeMapId());
+        assertEquals(16, reloaded.region().sizeX());
+        assertEquals(8.0, reloaded.spawn().getX());
+        assertEquals(90f, reloaded.spawn().getYaw());
+    }
+
+    @Test
+    void activeIdFallsBackToAnExistingMap() throws IOException {
+        WorldMock world = server.addSimpleWorld("arena");
+        ArenaStore store = new ArenaStore(plugin, tempDir.toFile());
+        store.load();
+        store.setRegion("alpha", world, new BlockPosition(0, 60, 0), new BlockPosition(1, 61, 1));
+        store.save();
+
+        Files.writeString(tempDir.resolve("arena.yml"),
+                "active: ghost\nmaps:\n  alpha:\n    world: arena\n    min: {x: 0, y: 60, z: 0}\n    max: {x: 1, y: 61, z: 1}\n");
+        store.load();
+
+        assertEquals("alpha", store.activeMapId());
+        assertEquals(1, store.region().max().x());
+    }
+
+    @Test
+    void setRegionReplacesTheBounds() {
+        WorldMock world = server.addSimpleWorld("arena");
+        ArenaStore store = new ArenaStore(plugin, tempDir.toFile());
+        store.load();
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(5, 63, 5));
+
+        assertEquals(6, store.region().sizeX());
+        assertEquals(6, store.region().sizeZ());
+    }
+}
