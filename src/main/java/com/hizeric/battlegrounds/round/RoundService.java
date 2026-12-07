@@ -117,6 +117,8 @@ public final class RoundService {
                 completeRestore(true);
                 return;
             }
+            // The arena is confirmed empty of players; clear loose entities before reconciling.
+            EntitySweeper.sweep(region);
             ArenaSnapshot snapshot = loadSnapshot(mapId);
             if (snapshot == null || !restore.beginRestore(region, mapId, snapshot)) {
                 completeRestore(true);
@@ -164,6 +166,13 @@ public final class RoundService {
     private void failRestore(RuntimeException exception) {
         plugin.getLogger().log(Level.SEVERE, "Round orchestration failed", exception);
         stopRestoreTask();
+        // An abandoned engine must not stay active behind a locked round: it may still hold
+        // chunk tickets and deliver callbacks. Cancellation is best effort; locking still wins.
+        try {
+            restore.cancel();
+        } catch (RuntimeException cancelFailure) {
+            plugin.getLogger().log(Level.SEVERE, "Restore cancellation failed", cancelFailure);
+        }
         if (round.state() == RoundState.RESTORING) {
             round.restoreFailed();
             progress.finish();
@@ -182,15 +191,21 @@ public final class RoundService {
             announce("<red>Arena restore failed. Deployment is locked until an admin retries.");
             return;
         }
-        // Post-restore cleanup happens BEFORE the round opens. If any of it throws, the arena is
-        // re-frozen and locked instead of being reported ready with a half-done cleanup.
+        // Post-restore cleanup happens BEFORE the round opens. If any of it throws or the arena
+        // does not come back READY, the arena is re-frozen and locked instead of being reported
+        // ready with a half-done cleanup.
         try {
             ArenaRegion region = arenaStore.region();
             if (region != null) EntitySweeper.sweep(region);
             // Repoint protection at the rebuilt arena and drop stale player-placed overrides.
             protection.reload(loadSnapshot(arenaStore.activeMapId()));
+            ArenaReadiness readiness = arenaStatus.refresh();
+            if (readiness != ArenaReadiness.READY) {
+                failRestore(new IllegalStateException(
+                        "arena readiness after a verified restore is " + readiness));
+                return;
+            }
             protection.setRestoreInProgress(false, null);
-            arenaStatus.refresh();
         } catch (RuntimeException exception) {
             protection.setRestoreInProgress(true, arenaStore.region());
             failRestore(exception);
@@ -327,10 +342,11 @@ public final class RoundService {
     }
 
     public void onJoin(Player player) {
-        if (player == null || round.state() != RoundState.RESTORING) return;
-        progress.add(player);
-        // A player joining mid-restore may land inside the frozen footprint (for example when
-        // the server spawn is in the arena). The restore invariant covers them too.
+        if (player == null) return;
+        if (round.state() == RoundState.RESTORING) progress.add(player);
+        // A player joining mid-restore (or after a failed restore, which stays frozen) may land
+        // inside the frozen footprint, for example when the server spawn is in the arena.
+        if (!protection.isRestoreInProgress()) return;
         ArenaRegion region = protection.restoreFrozenRegion();
         if (region == null) region = arenaStore.region();
         if (region == null || !region.containsHorizontal(player.getLocation())) return;

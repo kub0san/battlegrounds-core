@@ -109,6 +109,22 @@ class ArenaProtectionTest {
     }
 
     @Test
+    void anotherWorldsEventDoesNotClearTheArenaOverride() {
+        org.bukkit.block.Block block = world.getBlockAt(1, 61, 1);
+        server.getPluginManager().callEvent(new BlockPlaceEvent(block, block.getState(),
+                block.getRelative(BlockFace.DOWN), new ItemStack(Material.STONE), player, true));
+
+        WorldMock other = server.addSimpleWorld("other");
+        org.bukkit.block.Block otherBlock = other.getBlockAt(1, 61, 1);
+        server.getPluginManager().callEvent(new org.bukkit.event.block.BlockBurnEvent(
+                otherBlock, otherBlock.getRelative(BlockFace.UP)));
+
+        BlockBreakEvent event = new BlockBreakEvent(block, player);
+        server.getPluginManager().callEvent(event);
+        assertFalse(event.isCancelled());
+    }
+
+    @Test
     void sweepRemovesLooseEntitiesButKeepsPlayersAndTaggedFurniture() {
         Zombie zombie = world.spawn(new Location(world, 2, 61, 2), Zombie.class);
         ArmorStand furniture = world.spawn(new Location(world, 3, 61, 3), ArmorStand.class);

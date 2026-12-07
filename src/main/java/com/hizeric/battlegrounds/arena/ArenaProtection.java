@@ -202,7 +202,9 @@ public final class ArenaProtection implements Listener {
             if (protectionEnabled()) event.setCancelled(true);
             return;
         }
-        playerPlaced.remove(BlockKey.pack(block.getX(), block.getY(), block.getZ()));
+        if (inside(region, block)) {
+            playerPlaced.remove(BlockKey.pack(block.getX(), block.getY(), block.getZ()));
+        }
     }
 
     @EventHandler(ignoreCancelled = true)
@@ -387,7 +389,7 @@ public final class ArenaProtection implements Listener {
                 it.remove();
             } else if (isProtectedBlock(region, block)) {
                 if (enabled) it.remove();
-            } else {
+            } else if (inside(region, block)) {
                 playerPlaced.remove(BlockKey.pack(block.getX(), block.getY(), block.getZ()));
             }
         }

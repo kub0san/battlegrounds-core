@@ -8,7 +8,9 @@ import org.bukkit.Location;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
+import net.kyori.adventure.text.Component;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -256,6 +258,10 @@ class RoundServiceTest {
         harness.service.tickRestore();
 
         assertEquals(RoundState.LOCKED, harness.service.round().state());
+        assertFalse(harness.restore.isRestoring());
+        assertTrue(harness.service.retryRestore());
+        assertEquals(RoundState.RESTORING, harness.service.round().state());
+        assertEquals(2, harness.restore.beginCount());
     }
 
     @Test
@@ -293,9 +299,53 @@ class RoundServiceTest {
         harness.service.endRound(EndReason.ADMIN); // RESTORING, protection frozen
         PlayerMock late = harness.server.addPlayer(); // spawns inside the 0..15 footprint
 
-        harness.service.onJoin(late);
+        harness.server.getPluginManager().callEvent(new PlayerJoinEvent(late, Component.text("joined")));
 
         assertEquals("hub", late.getWorld().getName());
+    }
+
+    @Test
+    void lateJoinerInsideALockedArenaIsEvacuated() {
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN);
+        harness.restore.finish(true);
+        harness.service.tickRestore(); // LOCKED, protection stays frozen
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+        PlayerMock late = harness.server.addPlayer();
+
+        harness.server.getPluginManager().callEvent(new PlayerJoinEvent(late, Component.text("joined")));
+
+        assertEquals("hub", late.getWorld().getName());
+    }
+
+    @Test
+    void restoreThatLeavesTheArenaNotReadyLocksInsteadOfOpening() {
+        class ArmingStatus extends ArenaStatus {
+            boolean armed;
+
+            ArmingStatus() {
+                super(harness.store, harness.snapshots);
+            }
+
+            @Override
+            public ArenaReadiness refresh() {
+                if (armed) return ArenaReadiness.INVALID;
+                return super.refresh();
+            }
+        }
+        ArmingStatus status = new ArmingStatus();
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, status, harness.restore, harness.protection,
+                new com.hizeric.battlegrounds.mode.RespawnMode(), new RestoreProgress());
+        assertTrue(service.join(harness.player));
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+        status.armed = true;
+
+        service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, service.round().state());
+        assertTrue(harness.protection.isRestoreInProgress());
     }
 
     @Test

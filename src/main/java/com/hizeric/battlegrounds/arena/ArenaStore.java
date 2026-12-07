@@ -70,7 +70,14 @@ public final class ArenaStore {
         }
         try {
             World loaded = Bukkit.createWorld(new WorldCreator(worldName));
-            if (loaded != null) plugin.getLogger().info("Loaded arena world '" + worldName + "'.");
+            if (loaded == null) return;
+            if (region.worldId() != null && !region.worldId().equals(loaded.getUID())) {
+                plugin.getLogger().warning("Arena world '" + worldName + "' has id " + loaded.getUID()
+                        + " but the arena is configured for " + region.worldId()
+                        + "; the map stays unusable until the configuration is fixed. Identity is not rebased.");
+                return;
+            }
+            plugin.getLogger().info("Loaded arena world '" + worldName + "'.");
         } catch (RuntimeException e) {
             plugin.getLogger().log(Level.WARNING, "Could not load arena world '" + worldName + "'.", e);
         }

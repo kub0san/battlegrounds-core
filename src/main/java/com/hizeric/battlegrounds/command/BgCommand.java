@@ -215,10 +215,12 @@ public final class BgCommand implements BasicCommand {
         }
 
         String mapId = arenaStore.activeMapId();
-        EntitySweeper.tagFurniture(region);
-        EntitySweeper.sweep(region);
         try {
+            // Capture loads every arena chunk; tag furniture afterwards so entities in chunks
+            // that were unloaded at command time are visible.
             ArenaSnapshot captured = snapshotStore.capture(mapId, region);
+            EntitySweeper.tagFurniture(region);
+            EntitySweeper.sweep(region);
             arenaStatus.invalidate();
             ArenaReadiness readiness = arenaStatus.refresh();
             if (readiness == ArenaReadiness.READY) {

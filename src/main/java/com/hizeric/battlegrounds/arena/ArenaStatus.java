@@ -70,7 +70,15 @@ public class ArenaStatus {
                         return false;
                     }
                 });
-        return cached = result.valid() ? ArenaReadiness.READY : ArenaReadiness.INVALID;
+        if (!result.valid()) return cached = ArenaReadiness.INVALID;
+
+        // A deploy point in another world would start a round that cannot accept players.
+        org.bukkit.Location spawn = map.spawn();
+        if (spawn == null || spawn.getWorld() == null
+                || (region.worldId() != null && !region.worldId().equals(spawn.getWorld().getUID()))) {
+            return cached = ArenaReadiness.INVALID;
+        }
+        return cached = ArenaReadiness.READY;
     }
 
     public void invalidate() {

@@ -62,6 +62,7 @@ public final class RoundTestHarness {
         server.getPluginManager().registerEvents(protection, plugin);
         service = new RoundService(plugin, settings, store, snapshots, status, restore,
                 protection, new RespawnMode(), new RestoreProgress());
+        server.getPluginManager().registerEvents(new RoundListener(service), plugin);
     }
 
     public RoundService emptyArenaService(Path tempDir) {

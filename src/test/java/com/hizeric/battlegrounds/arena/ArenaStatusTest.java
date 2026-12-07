@@ -60,6 +60,7 @@ class ArenaStatusTest {
     @Test
     void readyOnlyWhenSnapshotMatchesTheRegion() throws IOException {
         store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        store.setSpawn("default", new org.bukkit.Location(world, 1, 64, 1));
         snapshots.capture("default", store.region());
         assertEquals(ArenaReadiness.READY, status.refresh());
     }
@@ -82,6 +83,15 @@ class ArenaStatusTest {
         snapshots.save("default", new ArenaSnapshot(base.mapId(), UUID.randomUUID().toString(),
                 base.minX(), base.minY(), base.minZ(), base.maxX(), base.maxY(), base.maxZ(),
                 base.capturedAt(), base.palette(), base.chunks()));
+
+        assertEquals(ArenaReadiness.INVALID, status.refresh());
+    }
+
+    @Test
+    void deploySpawnInAnotherWorldIsNotReady() throws IOException {
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        snapshots.capture("default", store.region());
+        store.setSpawn("default", new org.bukkit.Location(server.addSimpleWorld("elsewhere"), 1, 64, 1));
 
         assertEquals(ArenaReadiness.INVALID, status.refresh());
     }

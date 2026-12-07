@@ -12,6 +12,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ArenaRegionTest {
@@ -54,5 +55,25 @@ class ArenaRegionTest {
         assertFalse(region.containsHorizontal(new Location(world, 16, 65, 1)));
         assertTrue(region.inWorld(world));
         assertFalse(region.inWorld(null));
+    }
+
+    @Test
+    void worldIdIsNotBypassedByANameMatch() {
+        WorldMock world = server.addSimpleWorld("arena");
+        ArenaRegion region = new ArenaRegion(UUID.randomUUID(), "arena",
+                new BlockPosition(0, 60, 0), new BlockPosition(1, 61, 1));
+
+        assertNull(region.world());
+        assertFalse(region.inWorld(world));
+    }
+
+    @Test
+    void legacyRegionWithoutWorldIdResolvesByName() {
+        WorldMock world = server.addSimpleWorld("arena");
+        ArenaRegion region = new ArenaRegion(null, "arena",
+                new BlockPosition(0, 60, 0), new BlockPosition(1, 61, 1));
+
+        assertEquals(world, region.world());
+        assertTrue(region.inWorld(world));
     }
 }

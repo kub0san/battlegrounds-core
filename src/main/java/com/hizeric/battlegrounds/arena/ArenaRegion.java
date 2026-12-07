@@ -46,15 +46,14 @@ public final class ArenaRegion {
     }
 
     public World world() {
-        World world = worldId == null ? null : Bukkit.getWorld(worldId);
-        if (world != null) return world;
+        if (worldId != null) return Bukkit.getWorld(worldId);
         return worldName == null || worldName.isBlank() ? null : Bukkit.getWorld(worldName);
     }
 
-    /** Compares the persisted UUID and then the name; never triggers a world load. */
+    /** Compares the persisted UUID when present; the name is only a legacy fallback. */
     public boolean inWorld(World other) {
         if (other == null) return false;
-        if (worldId != null && worldId.equals(other.getUID())) return true;
+        if (worldId != null) return worldId.equals(other.getUID());
         return worldName != null && worldName.equals(other.getName());
     }
 
