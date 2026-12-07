@@ -1,0 +1,88 @@
+package com.hizeric.battlegrounds.arena;
+
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockbukkit.mockbukkit.MockBukkit;
+import org.mockbukkit.mockbukkit.ServerMock;
+import org.mockbukkit.mockbukkit.world.WorldMock;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.UUID;
+import java.util.logging.Logger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class ArenaStatusTest {
+
+    private ServerMock server;
+    private JavaPlugin plugin;
+    private WorldMock world;
+    private ArenaStore store;
+    private ArenaSnapshotStore snapshots;
+    private ArenaStatus status;
+
+    @TempDir
+    Path tempDir;
+
+    @BeforeEach
+    void setUp() {
+        server = MockBukkit.mock();
+        plugin = MockBukkit.createMockPlugin();
+        world = server.addSimpleWorld("arena");
+        store = new ArenaStore(plugin, tempDir.resolve("battleground").toFile());
+        store.load();
+        snapshots = new ArenaSnapshotStore(tempDir.resolve("arena"), Logger.getLogger("test"));
+        status = new ArenaStatus(store, snapshots);
+    }
+
+    @AfterEach
+    void tearDown() {
+        MockBukkit.unmock();
+    }
+
+    @Test
+    void unconfiguredArenaIsUnconfigured() {
+        assertEquals(ArenaReadiness.UNCONFIGURED, status.refresh());
+    }
+
+    @Test
+    void missingSnapshotIsNotReady() {
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        assertEquals(ArenaReadiness.NEEDS_SNAPSHOT, status.refresh());
+    }
+
+    @Test
+    void readyOnlyWhenSnapshotMatchesTheRegion() throws IOException {
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        snapshots.capture("default", store.region());
+        assertEquals(ArenaReadiness.READY, status.refresh());
+    }
+
+    @Test
+    void regionChangeMakesTheMapInvalid() throws IOException {
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        snapshots.capture("default", store.region());
+        status.refresh();
+
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(5, 63, 5));
+
+        assertEquals(ArenaReadiness.INVALID, status.readiness());
+    }
+
+    @Test
+    void recreatedWorldWithTheSameNameIsInvalid() throws IOException {
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        ArenaSnapshot base = snapshots.capture("default", store.region());
+        snapshots.save("default", new ArenaSnapshot(base.mapId(), UUID.randomUUID().toString(),
+                base.minX(), base.minY(), base.minZ(), base.maxX(), base.maxY(), base.maxZ(),
+                base.capturedAt(), base.palette(), base.chunks()));
+
+        assertEquals(ArenaReadiness.INVALID, status.refresh());
+    }
+}
