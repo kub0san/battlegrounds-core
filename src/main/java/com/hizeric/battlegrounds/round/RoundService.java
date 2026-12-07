@@ -187,6 +187,7 @@ public final class RoundService {
     }
 
     public boolean startRound() {
+        if (arenaStatus.readiness() != ArenaReadiness.READY) return false;
         if (!round.start(settings.get().roundDurationSeconds())) return false;
         warned = false;
         mode.onRoundStart(round);

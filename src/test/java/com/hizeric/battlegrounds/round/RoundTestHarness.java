@@ -21,22 +21,22 @@ import java.nio.file.Path;
 import java.util.logging.Logger;
 
 /** Builds a MockBukkit world + store + snapshot + round service for tests. */
-final class RoundTestHarness {
+public final class RoundTestHarness {
 
-    final ServerMock server;
-    final JavaPlugin plugin;
-    final WorldMock world;
-    final WorldMock hubWorld;
-    final PlayerMock player;
-    final SettingsHolder settings;
-    final ArenaStore store;
-    final ArenaSnapshotStore snapshots;
-    final FakeRestoreHandle restore = new FakeRestoreHandle();
-    final ArenaProtection protection;
-    final ArenaStatus status;
-    final RoundService service;
+    public final ServerMock server;
+    public final JavaPlugin plugin;
+    public final WorldMock world;
+    public final WorldMock hubWorld;
+    public final PlayerMock player;
+    public final SettingsHolder settings;
+    public final ArenaStore store;
+    public final ArenaSnapshotStore snapshots;
+    public final FakeRestoreHandle restore = new FakeRestoreHandle();
+    public final ArenaProtection protection;
+    public final ArenaStatus status;
+    public final RoundService service;
 
-    RoundTestHarness(Path tempDir) {
+    public RoundTestHarness(Path tempDir) {
         server = MockBukkit.mock();
         plugin = MockBukkit.createMockPlugin();
         world = server.addSimpleWorld("arena");
@@ -61,7 +61,7 @@ final class RoundTestHarness {
                 protection, new RespawnMode(), new RestoreProgress());
     }
 
-    RoundService emptyArenaService(Path tempDir) {
+    public RoundService emptyArenaService(Path tempDir) {
         ArenaStore emptyStore = new ArenaStore(plugin, tempDir.resolve("empty").toFile());
         emptyStore.load();
         ArenaStatus emptyStatus = new ArenaStatus(emptyStore, snapshots);
@@ -69,7 +69,7 @@ final class RoundTestHarness {
                 protection, new RespawnMode(), new RestoreProgress());
     }
 
-    void close() {
+    public void close() {
         MockBukkit.unmock();
     }
 }

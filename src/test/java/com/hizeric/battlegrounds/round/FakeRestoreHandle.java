@@ -5,7 +5,7 @@ import com.hizeric.battlegrounds.arena.restore.RestoreHandle;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
 
 /** Controllable fake restore for round-orchestration tests. */
-final class FakeRestoreHandle implements RestoreHandle {
+public final class FakeRestoreHandle implements RestoreHandle {
 
     private int beginCount;
     private boolean restoring;
@@ -49,13 +49,13 @@ final class FakeRestoreHandle implements RestoreHandle {
         restoring = false;
     }
 
-    void finish(boolean failed) {
+    public void finish(boolean failed) {
         this.failed = failed;
         this.restoring = false;
         if (!failed) progress = 100;
     }
 
-    int beginCount() {
+    public int beginCount() {
         return beginCount;
     }
 }
