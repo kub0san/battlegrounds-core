@@ -1,0 +1,26 @@
+package com.hizeric.battlegrounds.arena.restore;
+
+import com.hizeric.battlegrounds.arena.ArenaRegion;
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
+
+/**
+ * The control surface a round uses to drive one arena reconcile. Implemented by
+ * {@link ArenaRestoreEngine}; kept narrow so round orchestration can be tested with a fake.
+ */
+public interface RestoreHandle {
+
+    boolean beginRestore(ArenaRegion region, String mapId, ArenaSnapshot snapshot);
+
+    /** Processes one tick of work. @return true when the restore reached a terminal state. */
+    boolean restoreStep();
+
+    boolean isRestoring();
+
+    /** True when the last restore failed or could not be verified. */
+    boolean restoreFailed();
+
+    /** 0..100 verified progress; a failed restore never reports 100. */
+    int progressPercent();
+
+    void cancel();
+}
