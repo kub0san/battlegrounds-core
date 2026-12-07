@@ -1,0 +1,17 @@
+round:
+  duration-seconds: 1200
+  warning-seconds: 15
+  pause-when-empty: true
+arena:
+  protection-enabled: true
+  restore:
+    ms-per-tick: 5
+    blocks-per-tick: 256
+    chunks-per-tick: 4
+hub:
+  world: world
+  x: 0.5
+  y: 64.0
+  z: 0.5
+  yaw: 0.0
+  pitch: 0.0
