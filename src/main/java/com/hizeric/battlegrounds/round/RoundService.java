@@ -1,0 +1,332 @@
+package com.hizeric.battlegrounds.round;
+
+import com.hizeric.battlegrounds.arena.ArenaMap;
+import com.hizeric.battlegrounds.arena.ArenaProtection;
+import com.hizeric.battlegrounds.arena.ArenaReadiness;
+import com.hizeric.battlegrounds.arena.ArenaRegion;
+import com.hizeric.battlegrounds.arena.ArenaStatus;
+import com.hizeric.battlegrounds.arena.ArenaStore;
+import com.hizeric.battlegrounds.arena.EntitySweeper;
+import com.hizeric.battlegrounds.arena.restore.RestoreHandle;
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
+import com.hizeric.battlegrounds.config.PluginSettings;
+import com.hizeric.battlegrounds.config.SettingsHolder;
+import com.hizeric.battlegrounds.mode.EliminationDecision;
+import com.hizeric.battlegrounds.mode.GameMode;
+import net.kyori.adventure.text.minimessage.MiniMessage;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.entity.Player;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitTask;
+
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.logging.Level;
+
+/**
+ * Drives one round: the clock task, player flow, evacuation and the single arena-restore workflow
+ * shared by round end, startup recovery and an admin retry.
+ *
+ * <p>Round decisions live in the pure {@link Round}; this class performs the Bukkit side effects
+ * and owns the {@link GameMode}.</p>
+ */
+public final class RoundService {
+
+    private final JavaPlugin plugin;
+    private final SettingsHolder settings;
+    private final ArenaStore arenaStore;
+    private final ArenaSnapshotStore snapshotStore;
+    private final ArenaStatus arenaStatus;
+    private final RestoreHandle restore;
+    private final ArenaProtection protection;
+    private final GameMode mode;
+    private final RestoreProgress progress;
+    private final Round round = new Round(new RoundClock());
+    private final Map<UUID, Location> respawnTargets = new HashMap<>();
+
+    private BukkitTask clockTask;
+    private BukkitTask restoreTask;
+    private boolean warned;
+
+    public RoundService(JavaPlugin plugin, SettingsHolder settings, ArenaStore arenaStore,
+                        ArenaSnapshotStore snapshotStore, ArenaStatus arenaStatus,
+                        RestoreHandle restore, ArenaProtection protection, GameMode mode,
+                        RestoreProgress progress) {
+        this.plugin = plugin;
+        this.settings = settings;
+        this.arenaStore = arenaStore;
+        this.snapshotStore = snapshotStore;
+        this.arenaStatus = arenaStatus;
+        this.restore = restore;
+        this.protection = protection;
+        this.mode = mode;
+        this.progress = progress;
+    }
+
+    public Round round() {
+        return round;
+    }
+
+    public void enable() {
+        recoverOnEnable();
+        if (clockTask == null) {
+            clockTask = Bukkit.getScheduler().runTaskTimer(plugin, this::tickClock, 20L, 20L);
+        }
+    }
+
+    public void disable() {
+        if (clockTask != null) {
+            clockTask.cancel();
+            clockTask = null;
+        }
+        stopRestoreTask();
+        restore.cancel();
+        progress.finish();
+        protection.setRestoreInProgress(false, null);
+    }
+
+    // ------------------------------------------------------------------ restore workflow
+
+    /** Startup always reconciles the active map before anyone can join. */
+    void recoverOnEnable() {
+        if (arenaStore.activeMap() == null) {
+            plugin.getLogger().info("No arena configured; deployment stays closed until one is set up.");
+            return;
+        }
+        if (round.recover()) beginRestoreWorkflow();
+    }
+
+    /**
+     * The one restore workflow. Every restore (round end, startup, retry) follows the same order:
+     * freeze protection, evacuate the whole footprint, confirm empty, load the snapshot, start the
+     * engine.
+     */
+    private void beginRestoreWorkflow() {
+        ArenaRegion region = arenaStore.region();
+        String mapId = arenaStore.activeMapId();
+        protection.setRestoreInProgress(true, region); // always first, even if the next check fails
+        if (region == null || !ArenaEvacuation.evacuate(region, hub(), plugin.getLogger())) {
+            completeRestore(true);
+            return;
+        }
+        ArenaSnapshot snapshot = loadSnapshot(mapId);
+        if (snapshot == null || !restore.beginRestore(region, mapId, snapshot)) {
+            completeRestore(true);
+            return;
+        }
+        progress.start();
+        startRestoreTask();
+    }
+
+    private void startRestoreTask() {
+        if (restoreTask != null) return;
+        restoreTask = Bukkit.getScheduler().runTaskTimer(plugin, this::tickRestore, 1L, 1L);
+    }
+
+    private void stopRestoreTask() {
+        if (restoreTask == null) return;
+        restoreTask.cancel();
+        restoreTask = null;
+    }
+
+    void tickRestore() {
+        if (!restore.isRestoring()) {
+            stopRestoreTask();
+            if (round.state() == RoundState.RESTORING) completeRestore(restore.restoreFailed());
+            return;
+        }
+        progress.update(restore.progressPercent());
+        if (restore.restoreStep()) {
+            stopRestoreTask();
+            completeRestore(restore.restoreFailed());
+        }
+    }
+
+    /** Terminal restore transition, guarded once by the round's RESTORING state. */
+    private void completeRestore(boolean failed) {
+        if (failed) {
+            if (!round.restoreFailed()) return;
+            progress.finish();
+            // Protection stays frozen while locked: the arena is not trustworthy.
+            announce("<red>Arena restore failed. Deployment is locked until an admin retries.");
+            return;
+        }
+        if (!round.restoreSucceeded()) return;
+        ArenaRegion region = arenaStore.region();
+        if (region != null) EntitySweeper.sweep(region);
+        protection.setRestoreInProgress(false, null);
+        arenaStatus.refresh();
+        progress.finish();
+        announce("<green>Round " + (round.number() + 1) + " is ready - use /bg join");
+    }
+
+    // ------------------------------------------------------------------ round lifecycle
+
+    /** Ends the running round exactly once and starts its restore. */
+    public void endRound(EndReason reason) {
+        RoundResult result = round.end(reason);
+        if (result == null) return;
+        mode.onRoundEnd(result);
+        announce("<yellow>Round " + result.roundNumber() + " ended.");
+        beginRestoreWorkflow();
+    }
+
+    /** Retries a locked restore from the same workflow. */
+    public boolean retryRestore() {
+        if (restore.isRestoring()) return false;
+        if (!round.retryRestore()) return false;
+        beginRestoreWorkflow();
+        return true;
+    }
+
+    public boolean startRound() {
+        if (!round.start(settings.get().roundDurationSeconds())) return false;
+        warned = false;
+        mode.onRoundStart(round);
+        return true;
+    }
+
+    public boolean setRemaining(int seconds) {
+        if (round.state() != RoundState.RUNNING) return false;
+        round.clock().setRemaining(seconds, settings.get().roundWarningSeconds());
+        warned = false;
+        return true;
+    }
+
+    public boolean join(Player player) {
+        if (player == null) return false;
+        UUID uuid = player.getUniqueId();
+        if (round.isParticipant(uuid)) return true;
+        if (!round.canJoin()) {
+            message(player, "<red>The arena is not ready.");
+            return false;
+        }
+        if (arenaStatus.readiness() != ArenaReadiness.READY) {
+            message(player, "<red>The arena is not ready.");
+            return false;
+        }
+        if (player.isDead()) {
+            message(player, "<red>You cannot join while dead.");
+            return false;
+        }
+        ArenaMap map = arenaStore.activeMap();
+        Location spawn = map == null ? null : map.spawn();
+        if (spawn == null || spawn.getWorld() == null) {
+            message(player, "<red>This arena has no deploy spawn.");
+            return false;
+        }
+        // Teleport first: a player must never count as deployed without reaching the arena.
+        if (!player.teleport(spawn)) {
+            message(player, "<red>Could not teleport you into the arena.");
+            return false;
+        }
+        boolean started = round.state() == RoundState.IDLE;
+        if (!round.join(uuid, settings.get().roundDurationSeconds())) {
+            Location hub = hub();
+            if (hub != null) player.teleport(hub);
+            return false;
+        }
+        if (started) {
+            warned = false;
+            mode.onRoundStart(round);
+        }
+        mode.onJoin(round, player);
+        return true;
+    }
+
+    public void leave(Player player) {
+        if (player == null) return;
+        if (round.leave(player.getUniqueId())) mode.onQuit(round, player);
+        respawnTargets.remove(player.getUniqueId());
+        Location hub = hub();
+        if (hub != null) player.teleport(hub);
+    }
+
+    public void onQuit(Player player) {
+        if (player == null) return;
+        if (round.leave(player.getUniqueId())) mode.onQuit(round, player);
+        respawnTargets.remove(player.getUniqueId());
+        // Empty roster pauses the clock (pause-when-empty); it never ends the round by itself.
+    }
+
+    /** Records the respawn destination; the round-end check happens on the next clock tick. */
+    public void onDeath(Player player) {
+        if (player == null || !round.isParticipant(player.getUniqueId())) return;
+        EliminationDecision decision = mode.onElimination(round, player);
+        if (decision == EliminationDecision.ELIMINATE) {
+            round.leave(player.getUniqueId());
+            mode.onQuit(round, player);
+            respawnTargets.put(player.getUniqueId(), hub());
+        } else {
+            ArenaMap map = arenaStore.activeMap();
+            respawnTargets.put(player.getUniqueId(), map == null ? hub() : map.spawn());
+        }
+    }
+
+    public Location respawnLocation(Player player) {
+        return player == null ? null : respawnTargets.remove(player.getUniqueId());
+    }
+
+    public void onJoin(Player player) {
+        if (player != null && round.state() == RoundState.RESTORING) progress.add(player);
+    }
+
+    void tickClock() {
+        if (round.state() != RoundState.RUNNING) return;
+        PluginSettings current = settings.get();
+        RoundClock.Phase phase = round.tick(current.pauseWhenEmpty(), current.roundWarningSeconds());
+        if (phase == RoundClock.Phase.WARNING && !warned) {
+            warned = true;
+            announce("<yellow>Round ending in <white>" + round.clock().secondsRemaining()
+                    + "s<yellow> - return to the hub!");
+        }
+        if (phase == RoundClock.Phase.ENDED) {
+            endRound(EndReason.TIME);
+            return;
+        }
+        if (mode.isRoundComplete(round)) endRound(EndReason.MODE);
+    }
+
+    public void reload() {
+        if (round.state() == RoundState.RUNNING || round.state() == RoundState.RESTORING) return;
+        plugin.reloadConfig();
+        settings.set(PluginSettings.from(plugin.getConfig(), plugin.getLogger()));
+        arenaStore.load();
+        arenaStatus.refresh();
+        protection.reload(loadSnapshot(arenaStore.activeMapId()));
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private ArenaSnapshot loadSnapshot(String mapId) {
+        try {
+            if (mapId == null || !snapshotStore.exists(mapId)) return null;
+            return snapshotStore.load(mapId);
+        } catch (IOException e) {
+            plugin.getLogger().log(Level.WARNING, "Could not load arena snapshot for " + mapId, e);
+            return null;
+        }
+    }
+
+    private Location hub() {
+        Location hub = settings.get().hub();
+        if (hub != null) return hub;
+        List<World> worlds = Bukkit.getWorlds();
+        return worlds.isEmpty() ? null : worlds.getFirst().getSpawnLocation();
+    }
+
+    private void announce(String miniMessage) {
+        Bukkit.broadcast(MiniMessage.miniMessage().deserialize(
+                "<gray>[Battleground] <reset>" + miniMessage));
+    }
+
+    private static void message(Player player, String miniMessage) {
+        player.sendMessage(MiniMessage.miniMessage().deserialize(miniMessage));
+    }
+}

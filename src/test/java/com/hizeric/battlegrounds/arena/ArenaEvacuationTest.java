@@ -45,9 +45,12 @@ class ArenaEvacuationTest {
     }
 
     @Test
-    void refusesAHubInsideTheRegion() {
+    void fallsBackOutsideTheFootprintWhenTheHubIsInside() {
         ArenaRegion region = region(0, 0, 0, 10, 10, 10);
-        assertFalse(ArenaEvacuation.evacuate(region, new Location(world, 5, 65, 5), Logger.getLogger("test")));
+        player.teleport(new Location(world, 5, 65, 5));
+
+        assertTrue(ArenaEvacuation.evacuate(region, new Location(world, 5, 65, 5), Logger.getLogger("test")));
+        assertFalse(region.containsHorizontal(player.getLocation()));
     }
 
     @Test
