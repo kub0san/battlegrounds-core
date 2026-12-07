@@ -52,6 +52,15 @@ public final class BattlegroundsCore extends JavaPlugin {
                 event.registrar().register("bg", "Battlegrounds command",
                         List.of("battleground"), command));
 
+        // Protection is inert until it is pointed at the active snapshot.
+        try {
+            String activeMap = arenaStore.activeMapId();
+            if (snapshots.exists(activeMap)) protection.reload(snapshots.load(activeMap));
+        } catch (java.io.IOException e) {
+            getLogger().log(java.util.logging.Level.WARNING,
+                    "Could not load the active arena snapshot for protection", e);
+        }
+
         rounds.enable();
     }
 

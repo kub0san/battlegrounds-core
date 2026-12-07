@@ -154,6 +154,16 @@ public final class ArenaStore {
                     + "no longer matches and the map is not playable until it is captured again.");
         }
         Location spawn = existing == null ? null : existing.spawn();
+        if (spawn != null && existing != null) {
+            boolean sameWorld = existing.region().worldId() != null
+                    ? existing.region().worldId().equals(world.getUID())
+                    : world.getName().equals(existing.region().worldName());
+            if (!sameWorld) {
+                plugin.getLogger().warning("Arena map '" + mapId + "' moved to world '"
+                        + world.getName() + "'; clearing the old deploy spawn.");
+                spawn = null;
+            }
+        }
         maps.put(mapId, new ArenaRegion(world.getUID(), world.getName(), min, max), spawn);
     }
 

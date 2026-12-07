@@ -15,6 +15,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ArenaStoreTest {
@@ -80,5 +82,20 @@ class ArenaStoreTest {
 
         assertEquals(6, store.region().sizeX());
         assertEquals(6, store.region().sizeZ());
+    }
+
+    @Test
+    void changingTheRegionWorldClearsTheDeploySpawn() {
+        WorldMock first = server.addSimpleWorld("first");
+        WorldMock second = server.addSimpleWorld("second");
+        ArenaStore store = new ArenaStore(plugin, tempDir.toFile());
+        store.load();
+        store.setRegion("default", first, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        store.setSpawn("default", new Location(first, 1, 64, 1));
+        assertNotNull(store.spawn());
+
+        store.setRegion("default", second, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+
+        assertNull(store.spawn());
     }
 }

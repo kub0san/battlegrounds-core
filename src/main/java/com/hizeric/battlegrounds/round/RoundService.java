@@ -109,20 +109,24 @@ public final class RoundService {
      * engine.
      */
     private void beginRestoreWorkflow() {
-        ArenaRegion region = arenaStore.region();
-        String mapId = arenaStore.activeMapId();
-        protection.setRestoreInProgress(true, region); // always first, even if the next check fails
-        if (region == null || !ArenaEvacuation.evacuate(region, hub(), plugin.getLogger())) {
-            completeRestore(true);
-            return;
+        try {
+            ArenaRegion region = arenaStore.region();
+            String mapId = arenaStore.activeMapId();
+            protection.setRestoreInProgress(true, region); // always first, even if the next check fails
+            if (region == null || !ArenaEvacuation.evacuate(region, hub(), plugin.getLogger())) {
+                completeRestore(true);
+                return;
+            }
+            ArenaSnapshot snapshot = loadSnapshot(mapId);
+            if (snapshot == null || !restore.beginRestore(region, mapId, snapshot)) {
+                completeRestore(true);
+                return;
+            }
+            progress.start();
+            startRestoreTask();
+        } catch (RuntimeException exception) {
+            failRestore(exception);
         }
-        ArenaSnapshot snapshot = loadSnapshot(mapId);
-        if (snapshot == null || !restore.beginRestore(region, mapId, snapshot)) {
-            completeRestore(true);
-            return;
-        }
-        progress.start();
-        startRestoreTask();
     }
 
     private void startRestoreTask() {
@@ -137,15 +141,34 @@ public final class RoundService {
     }
 
     void tickRestore() {
-        if (!restore.isRestoring()) {
-            stopRestoreTask();
-            if (round.state() == RoundState.RESTORING) completeRestore(restore.restoreFailed());
-            return;
+        try {
+            if (!restore.isRestoring()) {
+                stopRestoreTask();
+                if (round.state() == RoundState.RESTORING) completeRestore(restore.restoreFailed());
+                return;
+            }
+            progress.update(restore.progressPercent());
+            if (restore.restoreStep()) {
+                stopRestoreTask();
+                completeRestore(restore.restoreFailed());
+            }
+        } catch (RuntimeException exception) {
+            failRestore(exception);
         }
-        progress.update(restore.progressPercent());
-        if (restore.restoreStep()) {
-            stopRestoreTask();
-            completeRestore(restore.restoreFailed());
+    }
+
+    /**
+     * Turns an unexpected orchestration throw into a visible, retryable LOCKED state instead of
+     * letting it cancel the repeating task and wedge the round in RESTORING.
+     */
+    private void failRestore(RuntimeException exception) {
+        plugin.getLogger().log(Level.SEVERE, "Round orchestration failed", exception);
+        stopRestoreTask();
+        if (round.state() == RoundState.RESTORING) {
+            round.restoreFailed();
+            progress.finish();
+            announce("<red>Round orchestration failed; the arena is locked. "
+                    + "Check the console and retry with /bg restore.");
         }
     }
 
@@ -161,6 +184,8 @@ public final class RoundService {
         if (!round.restoreSucceeded()) return;
         ArenaRegion region = arenaStore.region();
         if (region != null) EntitySweeper.sweep(region);
+        // Repoint protection at the rebuilt arena and drop stale player-placed overrides.
+        protection.reload(loadSnapshot(arenaStore.activeMapId()));
         protection.setRestoreInProgress(false, null);
         arenaStatus.refresh();
         progress.finish();
@@ -280,19 +305,23 @@ public final class RoundService {
     }
 
     void tickClock() {
-        if (round.state() != RoundState.RUNNING) return;
-        PluginSettings current = settings.get();
-        RoundClock.Phase phase = round.tick(current.pauseWhenEmpty(), current.roundWarningSeconds());
-        if (phase == RoundClock.Phase.WARNING && !warned) {
-            warned = true;
-            announce("<yellow>Round ending in <white>" + round.clock().secondsRemaining()
-                    + "s<yellow> - return to the hub!");
+        try {
+            if (round.state() != RoundState.RUNNING) return;
+            PluginSettings current = settings.get();
+            RoundClock.Phase phase = round.tick(current.pauseWhenEmpty(), current.roundWarningSeconds());
+            if (phase == RoundClock.Phase.WARNING && !warned) {
+                warned = true;
+                announce("<yellow>Round ending in <white>" + round.clock().secondsRemaining()
+                        + "s<yellow> - return to the hub!");
+            }
+            if (phase == RoundClock.Phase.ENDED) {
+                endRound(EndReason.TIME);
+                return;
+            }
+            if (mode.isRoundComplete(round)) endRound(EndReason.MODE);
+        } catch (RuntimeException exception) {
+            failRestore(exception);
         }
-        if (phase == RoundClock.Phase.ENDED) {
-            endRound(EndReason.TIME);
-            return;
-        }
-        if (mode.isRoundComplete(round)) endRound(EndReason.MODE);
     }
 
     public void reload() {

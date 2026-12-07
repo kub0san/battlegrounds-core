@@ -170,4 +170,88 @@ class RoundServiceTest {
 
         assertEquals(300, harness.settings.get().roundDurationSeconds());
     }
+
+    @Test
+    void protectionOverridesAreClearedAfterRestore() {
+        org.bukkit.block.Block block = harness.world.getBlockAt(2, 61, 2);
+        block.setType(org.bukkit.Material.AIR);
+        harness.server.getPluginManager().callEvent(new org.bukkit.event.block.BlockPlaceEvent(
+                block, block.getState(), block.getRelative(org.bukkit.block.BlockFace.DOWN),
+                new org.bukkit.inventory.ItemStack(org.bukkit.Material.STONE), harness.player, true));
+        org.bukkit.event.block.BlockBreakEvent before =
+                new org.bukkit.event.block.BlockBreakEvent(block, harness.player);
+        harness.server.getPluginManager().callEvent(before);
+        assertFalse(before.isCancelled());
+
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+        harness.service.tickRestore();
+
+        org.bukkit.event.block.BlockBreakEvent after =
+                new org.bukkit.event.block.BlockBreakEvent(block, harness.player);
+        harness.server.getPluginManager().callEvent(after);
+        assertTrue(after.isCancelled());
+    }
+
+    @Test
+    void evacuationFailureLocksWithoutStartingARestore() {
+        harness.player.teleport(new Location(harness.world, 5, 65, 5));
+        harness.server.getPluginManager().registerEvents(new Listener() {
+            @EventHandler
+            public void onTeleport(PlayerTeleportEvent event) {
+                event.setCancelled(true);
+            }
+        }, harness.plugin);
+        harness.service.startRound();
+
+        harness.service.endRound(EndReason.ADMIN);
+
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+        assertEquals(0, harness.restore.beginCount());
+    }
+
+    @Test
+    void startupWithReadyArenaRestoresBeforeOpening() {
+        harness.service.enable();
+
+        assertEquals(RoundState.RESTORING, harness.service.round().state());
+        assertEquals(1, harness.restore.beginCount());
+
+        harness.restore.finish(false);
+        harness.service.tickRestore();
+        assertEquals(RoundState.IDLE, harness.service.round().state());
+    }
+
+    @Test
+    void clockDrivenEndTriggersRestore() {
+        harness.service.join(harness.player);
+        harness.service.setRemaining(1);
+
+        harness.service.tickClock();
+
+        assertEquals(RoundState.RESTORING, harness.service.round().state());
+        assertEquals(1, harness.restore.beginCount());
+    }
+
+    @Test
+    void beginFailureLocksInsteadOfWedging() {
+        harness.service.join(harness.player);
+        harness.restore.throwOnBegin = true;
+
+        harness.service.endRound(EndReason.ADMIN);
+
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+    }
+
+    @Test
+    void restoreStepFailureLocksInsteadOfWedging() {
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN);
+        harness.restore.throwOnStep = true;
+
+        harness.service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+    }
 }

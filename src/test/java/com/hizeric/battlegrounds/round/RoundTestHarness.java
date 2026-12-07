@@ -49,6 +49,8 @@ public final class RoundTestHarness {
         store.setRegion("default", world,
                 new BlockPosition(0, 60, 0), new BlockPosition(15, 70, 15));
         store.setSpawn("default", new Location(world, 8, 65, 8));
+        // Captured structure for protection tests: the snapshot contains a real block.
+        world.getBlockAt(2, 61, 2).setType(org.bukkit.Material.STONE);
         snapshots = new ArenaSnapshotStore(tempDir.resolve("arena"), Logger.getLogger("test"));
         try {
             snapshots.capture("default", store.region());
@@ -57,6 +59,7 @@ public final class RoundTestHarness {
         }
         status = new ArenaStatus(store, snapshots);
         protection = new ArenaProtection(settings::get, store::region);
+        server.getPluginManager().registerEvents(protection, plugin);
         service = new RoundService(plugin, settings, store, snapshots, status, restore,
                 protection, new RespawnMode(), new RestoreProgress());
     }

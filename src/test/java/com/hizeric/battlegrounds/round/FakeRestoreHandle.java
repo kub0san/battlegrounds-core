@@ -11,9 +11,12 @@ public final class FakeRestoreHandle implements RestoreHandle {
     private boolean restoring;
     private boolean failed;
     private int progress;
+    public boolean throwOnBegin;
+    public boolean throwOnStep;
 
     @Override
     public boolean beginRestore(ArenaRegion region, String mapId, ArenaSnapshot snapshot) {
+        if (throwOnBegin) throw new IllegalStateException("boom");
         beginCount++;
         restoring = true;
         failed = false;
@@ -23,6 +26,7 @@ public final class FakeRestoreHandle implements RestoreHandle {
 
     @Override
     public boolean restoreStep() {
+        if (throwOnStep) throw new IllegalStateException("boom");
         if (!restoring) return true;
         progress = 100;
         restoring = false;

@@ -79,11 +79,6 @@ public final class ArenaProtection implements Listener {
     /** Repoints protection at a snapshot and clears player overrides (after a restore/reload). */
     public void reload(ArenaSnapshot snapshot) {
         playerPlaced.clear();
-        reloadPreservingPlaced(snapshot);
-    }
-
-    /** Repoints protection without dropping player overrides (a live capture keeps the round). */
-    public void reloadPreservingPlaced(ArenaSnapshot snapshot) {
         this.capturedAt = snapshot == null
                 ? (x, y, z) -> false
                 : (x, y, z) -> !ArenaSnapshot.isAir(snapshot.stateAt(x, y, z));
