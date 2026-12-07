@@ -16,7 +16,7 @@ import java.util.Objects;
  * against the map id and region identity. Any code that changes the region or writes a snapshot
  * must call {@link #invalidate()} (or {@link #refresh()}) afterwards. Main thread only.</p>
  */
-public final class ArenaStatus {
+public class ArenaStatus {
 
     private final ArenaStore maps;
     private final ArenaSnapshotStore snapshots;

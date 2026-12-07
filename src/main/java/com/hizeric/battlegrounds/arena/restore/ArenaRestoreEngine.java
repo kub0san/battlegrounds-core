@@ -662,6 +662,11 @@ public final class ArenaRestoreEngine implements RestoreHandle {
     };
 
     private void releaseTicketsSafely() {
+        releaseTickets();
+    }
+
+    /** @return chunk keys whose ticket release failed (still tracked by the ledger for a retry) */
+    private List<String> releaseTickets() {
         try {
             List<String> failed = deps.tickets().releaseAll();
             if (!failed.isEmpty()) {
@@ -671,11 +676,13 @@ public final class ArenaRestoreEngine implements RestoreHandle {
                             + "tracked for a retry: " + failed);
                 }
             }
+            return failed;
         } catch (RuntimeException exception) {
             ticketReleaseFailures++;
             if (logger != null) {
                 logger.warning("Arena restore: chunk ticket release failed: " + exception.getMessage());
             }
+            return List.of("unknown");
         } finally {
             chunkTickets.clear();
         }
@@ -692,7 +699,15 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         if (!restoring && phase == Phase.DONE) return;
         restoring = false;
         phase = Phase.DONE;
-        releaseTicketsSafely();
+        List<String> failedTickets = releaseTickets();
+        if (!failedTickets.isEmpty()) {
+            // The blocks are restored, but the cleanup guarantee is not met: stay locked.
+            queue.fail();
+            if (logger != null) {
+                logger.warning("Arena restore could not release " + failedTickets.size()
+                        + " chunk ticket(s); the arena stays locked: " + failedTickets);
+            }
+        }
         clearTransientState();
     }
 

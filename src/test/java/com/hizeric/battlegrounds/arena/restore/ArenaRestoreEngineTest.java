@@ -172,7 +172,7 @@ class ArenaRestoreEngineTest {
     }
 
     @Test
-    void ticketReleaseFailureIsObservable() {
+    void ticketReleaseFailurePreventsSuccess() {
         TicketLedger<String> failingRelease = new TicketLedger<>(k -> ticketEvents.add("+" + k), k -> {
             throw new IllegalStateException("release boom");
         });
@@ -182,8 +182,34 @@ class ArenaRestoreEngineTest {
         assertTrue(engine.beginRestore(region(), "default", oneCellSnapshot("minecraft:air")));
         assertTrue(runToCompletion(engine));
 
-        assertFalse(engine.restoreFailed());
+        assertTrue(engine.restoreFailed());
+        assertTrue(engine.progressPercent() < 100);
         assertEquals(1, engine.ticketReleaseFailures());
+    }
+
+    @Test
+    void callbackFromAnOlderRestoreCannotAffectANewerOne() {
+        QueueingMainRunner runner = new QueueingMainRunner();
+        CompletableFuture<Chunk> firstLoad = new CompletableFuture<>();
+        CompletableFuture<Chunk> secondLoad = new CompletableFuture<>();
+        List<CompletableFuture<Chunk>> loads = List.of(firstLoad, secondLoad);
+        java.util.concurrent.atomic.AtomicInteger index = new java.util.concurrent.atomic.AtomicInteger();
+        ArenaRestoreEngine engine = engine((w, cx, cz) -> loads.get(index.getAndIncrement()), runner);
+
+        assertTrue(engine.beginRestore(region(), "default", oneCellSnapshot("minecraft:stone")));
+        engine.restoreStep(); // dispatch restore A
+        assertTrue(engine.beginRestore(region(), "default", oneCellSnapshot("minecraft:air")));
+        engine.restoreStep(); // dispatch restore B
+
+        firstLoad.complete(world.getChunkAt(0, 0)); // A's callback is stale
+        runner.drain();
+        assertTrue(writes.isEmpty()); // A would have written stone
+        assertFalse(engine.restoreFailed());
+
+        secondLoad.complete(world.getChunkAt(0, 0));
+        runner.drain();
+        assertTrue(runToCompletion(engine));
+        assertTrue(writes.isEmpty());
     }
 
     @Test

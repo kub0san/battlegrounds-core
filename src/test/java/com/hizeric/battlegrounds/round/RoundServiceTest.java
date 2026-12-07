@@ -1,6 +1,9 @@
 package com.hizeric.battlegrounds.round;
 
+import com.hizeric.battlegrounds.arena.ArenaReadiness;
+import com.hizeric.battlegrounds.arena.ArenaStatus;
 import com.hizeric.battlegrounds.arena.BlockPosition;
+import com.hizeric.battlegrounds.mode.GameMode;
 import org.bukkit.Location;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.EventHandler;
@@ -253,5 +256,69 @@ class RoundServiceTest {
         harness.service.tickRestore();
 
         assertEquals(RoundState.LOCKED, harness.service.round().state());
+    }
+
+    @Test
+    void cleanupFailureAfterBlocksLocksInsteadOfOpening() {
+        class ArmingStatus extends ArenaStatus {
+            boolean armed;
+
+            ArmingStatus() {
+                super(harness.store, harness.snapshots);
+            }
+
+            @Override
+            public ArenaReadiness refresh() {
+                if (armed) throw new IllegalStateException("cleanup boom");
+                return super.refresh();
+            }
+        }
+        ArmingStatus status = new ArmingStatus();
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, status, harness.restore, harness.protection,
+                new com.hizeric.battlegrounds.mode.RespawnMode(), new RestoreProgress());
+        assertTrue(service.join(harness.player));
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+        status.armed = true;
+
+        service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, service.round().state());
+    }
+
+    @Test
+    void lateJoinerInsideTheFrozenArenaIsEvacuated() {
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN); // RESTORING, protection frozen
+        PlayerMock late = harness.server.addPlayer(); // spawns inside the 0..15 footprint
+
+        harness.service.onJoin(late);
+
+        assertEquals("hub", late.getWorld().getName());
+    }
+
+    @Test
+    void throwingModeCallbackDoesNotWedgeTheRestore() {
+        GameMode throwing = new GameMode() {
+            @Override
+            public String id() {
+                return "throwing";
+            }
+
+            @Override
+            public void onRoundEnd(RoundResult result) {
+                throw new IllegalStateException("mode boom");
+            }
+        };
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection, throwing,
+                new RestoreProgress());
+        service.join(harness.player);
+
+        service.endRound(EndReason.ADMIN);
+
+        assertEquals(RoundState.RESTORING, service.round().state());
+        assertEquals(1, harness.restore.beginCount());
     }
 }

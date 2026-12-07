@@ -174,20 +174,29 @@ public final class RoundService {
 
     /** Terminal restore transition, guarded once by the round's RESTORING state. */
     private void completeRestore(boolean failed) {
+        if (round.state() != RoundState.RESTORING) return;
         if (failed) {
-            if (!round.restoreFailed()) return;
+            round.restoreFailed();
             progress.finish();
             // Protection stays frozen while locked: the arena is not trustworthy.
             announce("<red>Arena restore failed. Deployment is locked until an admin retries.");
             return;
         }
+        // Post-restore cleanup happens BEFORE the round opens. If any of it throws, the arena is
+        // re-frozen and locked instead of being reported ready with a half-done cleanup.
+        try {
+            ArenaRegion region = arenaStore.region();
+            if (region != null) EntitySweeper.sweep(region);
+            // Repoint protection at the rebuilt arena and drop stale player-placed overrides.
+            protection.reload(loadSnapshot(arenaStore.activeMapId()));
+            protection.setRestoreInProgress(false, null);
+            arenaStatus.refresh();
+        } catch (RuntimeException exception) {
+            protection.setRestoreInProgress(true, arenaStore.region());
+            failRestore(exception);
+            return;
+        }
         if (!round.restoreSucceeded()) return;
-        ArenaRegion region = arenaStore.region();
-        if (region != null) EntitySweeper.sweep(region);
-        // Repoint protection at the rebuilt arena and drop stale player-placed overrides.
-        protection.reload(loadSnapshot(arenaStore.activeMapId()));
-        protection.setRestoreInProgress(false, null);
-        arenaStatus.refresh();
         progress.finish();
         announce("<green>Round " + (round.number() + 1) + " is ready - use /bg join");
     }
@@ -198,9 +207,19 @@ public final class RoundService {
     public void endRound(EndReason reason) {
         RoundResult result = round.end(reason);
         if (result == null) return;
-        mode.onRoundEnd(result);
+        // A mode callback must never wedge the round in RESTORING: isolate it, then restore.
+        modeCallback("onRoundEnd", () -> mode.onRoundEnd(result));
         announce("<yellow>Round " + result.roundNumber() + " ended.");
         beginRestoreWorkflow();
+    }
+
+    private void modeCallback(String what, Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException exception) {
+            plugin.getLogger().log(java.util.logging.Level.SEVERE,
+                    "Game mode callback failed: " + what, exception);
+        }
     }
 
     /** Retries a locked restore from the same workflow. */
@@ -215,7 +234,7 @@ public final class RoundService {
         if (arenaStatus.readiness() != ArenaReadiness.READY) return false;
         if (!round.start(settings.get().roundDurationSeconds())) return false;
         warned = false;
-        mode.onRoundStart(round);
+        modeCallback("onRoundStart", () -> mode.onRoundStart(round));
         return true;
     }
 
@@ -261,15 +280,15 @@ public final class RoundService {
         }
         if (started) {
             warned = false;
-            mode.onRoundStart(round);
+            modeCallback("onRoundStart", () -> mode.onRoundStart(round));
         }
-        mode.onJoin(round, player);
+        modeCallback("onJoin", () -> mode.onJoin(round, player));
         return true;
     }
 
     public void leave(Player player) {
         if (player == null) return;
-        if (round.leave(player.getUniqueId())) mode.onQuit(round, player);
+        if (round.leave(player.getUniqueId())) modeCallback("onQuit", () -> mode.onQuit(round, player));
         respawnTargets.remove(player.getUniqueId());
         Location hub = hub();
         if (hub != null) player.teleport(hub);
@@ -277,7 +296,7 @@ public final class RoundService {
 
     public void onQuit(Player player) {
         if (player == null) return;
-        if (round.leave(player.getUniqueId())) mode.onQuit(round, player);
+        if (round.leave(player.getUniqueId())) modeCallback("onQuit", () -> mode.onQuit(round, player));
         respawnTargets.remove(player.getUniqueId());
         // Empty roster pauses the clock (pause-when-empty); it never ends the round by itself.
     }
@@ -285,10 +304,17 @@ public final class RoundService {
     /** Records the respawn destination; the round-end check happens on the next clock tick. */
     public void onDeath(Player player) {
         if (player == null || !round.isParticipant(player.getUniqueId())) return;
-        EliminationDecision decision = mode.onElimination(round, player);
+        EliminationDecision decision;
+        try {
+            decision = mode.onElimination(round, player);
+        } catch (RuntimeException exception) {
+            plugin.getLogger().log(java.util.logging.Level.SEVERE,
+                    "Game mode callback failed: onElimination", exception);
+            decision = EliminationDecision.RESPAWN;
+        }
         if (decision == EliminationDecision.ELIMINATE) {
             round.leave(player.getUniqueId());
-            mode.onQuit(round, player);
+            modeCallback("onQuit", () -> mode.onQuit(round, player));
             respawnTargets.put(player.getUniqueId(), hub());
         } else {
             ArenaMap map = arenaStore.activeMap();
@@ -301,7 +327,18 @@ public final class RoundService {
     }
 
     public void onJoin(Player player) {
-        if (player != null && round.state() == RoundState.RESTORING) progress.add(player);
+        if (player == null || round.state() != RoundState.RESTORING) return;
+        progress.add(player);
+        // A player joining mid-restore may land inside the frozen footprint (for example when
+        // the server spawn is in the arena). The restore invariant covers them too.
+        ArenaRegion region = protection.restoreFrozenRegion();
+        if (region == null) region = arenaStore.region();
+        if (region == null || !region.containsHorizontal(player.getLocation())) return;
+        Location destination = ArenaEvacuation.safeDestination(region, hub(), player.getWorld());
+        if (destination == null || !player.teleport(destination)) {
+            player.kick(MiniMessage.miniMessage().deserialize(
+                    "<red>The arena is regenerating. Please rejoin in a moment."));
+        }
     }
 
     void tickClock() {

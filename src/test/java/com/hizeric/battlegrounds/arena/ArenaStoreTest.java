@@ -98,4 +98,18 @@ class ArenaStoreTest {
 
         assertNull(store.spawn());
     }
+
+    @Test
+    void unresolvedWorldIdIsNotRepairedFromTheName() throws IOException {
+        WorldMock world = server.addSimpleWorld("arena");
+        java.util.UUID persisted = java.util.UUID.randomUUID();
+        Files.writeString(tempDir.resolve("arena.yml"),
+                "active: default\nmaps:\n  default:\n    world: arena\n    world-id: " + persisted
+                        + "\n    min: {x: 0, y: 60, z: 0}\n    max: {x: 1, y: 61, z: 1}\n");
+        ArenaStore store = new ArenaStore(plugin, tempDir.toFile());
+
+        store.load();
+
+        assertEquals(persisted, store.region().worldId());
+    }
 }

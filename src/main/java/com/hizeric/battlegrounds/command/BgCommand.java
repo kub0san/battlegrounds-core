@@ -219,13 +219,16 @@ public final class BgCommand implements BasicCommand {
         EntitySweeper.sweep(region);
         try {
             ArenaSnapshot captured = snapshotStore.capture(mapId, region);
-            protection.reload(captured);
             arenaStatus.invalidate();
             ArenaReadiness readiness = arenaStatus.refresh();
             if (readiness == ArenaReadiness.READY) {
+                // Publish the baseline first; activate protection only for a validated snapshot,
+                // and only outside a locked arena (a locked arena re-activates after its restore).
+                if (rounds.round().state() == RoundState.IDLE) protection.reload(captured);
                 msg(sender, "<green>Captured map '<white>" + mapId + "<green>'.");
             } else {
-                msg(sender, "<yellow>Captured, but the snapshot does not validate (" + readiness + ").");
+                msg(sender, "<yellow>Captured, but the snapshot does not validate (" + readiness
+                        + "); protection was left unchanged.");
             }
             if (rounds.round().state() == RoundState.LOCKED) {
                 msg(sender, "<yellow>Run /bg restore to reconcile the arena.");

@@ -64,8 +64,6 @@ tasks.register<Test>("paper26Test") {
     testClassesDirs = paper26Test.output.classesDirs
     classpath = paper26Test.runtimeClasspath
     useJUnitPlatform()
-    // The bootstrap commit has no tests yet; later tasks add them.
-    failOnNoDiscoveredTests = false
     testLogging { events("passed", "failed", "skipped"); showStandardStreams = false }
 }
 

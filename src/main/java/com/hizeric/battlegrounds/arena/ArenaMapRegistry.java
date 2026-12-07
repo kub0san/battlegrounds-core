@@ -136,13 +136,21 @@ public final class ArenaMapRegistry {
         try {
             if (rawWorldId != null && !rawWorldId.isBlank()) worldId = UUID.fromString(rawWorldId);
         } catch (IllegalArgumentException ignored) {
-            // fall back to the name
+            // an unreadable id is treated as absent
         }
-        World world = worldId == null ? null : Bukkit.getWorld(worldId);
-        if (world == null) world = Bukkit.getWorld(worldName);
-        if (world != null) {
-            worldId = world.getUID();
-            worldName = world.getName();
+        World world = null;
+        if (worldId != null) {
+            world = Bukkit.getWorld(worldId);
+            if (world != null) {
+                worldName = world.getName();
+            } else {
+                logger.warning("Arena map '" + id + "' references world id " + worldId
+                        + " which is not loaded; keeping the persisted identity instead of "
+                        + "repairing it from the world name '" + worldName + "'.");
+            }
+        } else {
+            world = Bukkit.getWorld(worldName);
+            if (world != null) worldId = world.getUID();
         }
 
         ArenaRegion region = new ArenaRegion(worldId, worldName,
