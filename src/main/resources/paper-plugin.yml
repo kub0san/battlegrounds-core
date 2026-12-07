@@ -1,0 +1,19 @@
+name: battlegrounds-core
+version: '${version}'
+main: com.hizeric.battlegrounds.BattlegroundsCore
+api-version: '1.21'
+authors: [hizeric]
+description: A modular Minecraft battleground platform.
+permissions:
+  battlegrounds.use:
+    description: Use battleground commands
+    default: true
+  battlegrounds.admin:
+    description: Manage arenas and control rounds
+    default: op
+dependencies:
+  server:
+    packetevents:
+      load: BEFORE
+      required: true
+      join-classpath: true

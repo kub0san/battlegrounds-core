@@ -1,0 +1,15 @@
+.gradle/
+build/
+out/
+.idea/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+Thumbs.db
+# agent / tooling scratch (local-only)
+.snapshots/
+.planning/
+.superpowers/
+.scratch/
+codereview-*.md

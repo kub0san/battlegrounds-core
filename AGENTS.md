@@ -1,0 +1,25 @@
+# AGENTS.md - battlegrounds-core
+
+Paper plugin, Java 25, base package `com.hizeric.battlegrounds`. Licensed GPL-3.0.
+
+## Build & verify
+
+- `.\gradlew.bat build` - both test lanes plus the jar (definition of done).
+- `.\gradlew.bat test` - Paper 1.21.11 lane.
+- `.\gradlew.bat paper26Test` - Paper 26.3 lane (same sources, newer API + MockBukkit).
+- JDK 25 under `C:\Tools\Java` on this machine; CI installs Temurin 25.
+
+## Rules
+
+- The per-map snapshot is the only source of truth for arena blocks. Never add a diff
+  ledger, a fallback block source, or a path that opens a round after a failed/skipped
+  restore.
+- World access on the main thread only. Chunk loads are async; writes are main-thread
+  with physics off. Never `Thread.sleep`.
+- Any failed restore leaves the round `LOCKED`; only a verified reconcile reopens it.
+- One plugin dependency: PacketEvents (declared in `paper-plugin.yml`). No WorldEdit,
+  FAWE, WorldGuard or bundled libraries.
+- Commands register through Paper's Brigadier lifecycle (`LifecycleEvents.COMMANDS` +
+  `BasicCommand`); `paper-plugin.yml` has no `commands` section.
+- Block states only: block-entity contents are not restored.
+- Paper/Leaf, not Folia.
