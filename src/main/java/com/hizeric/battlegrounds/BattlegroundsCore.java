@@ -65,7 +65,7 @@ public final class BattlegroundsCore extends JavaPlugin {
         GuiService gui = new GuiService(this, rounds, credits, loadouts, market);
         mode.attachGui(gui);
 
-        getServer().getPluginManager().registerEvents(new RoundListener(rounds), this);
+        getServer().getPluginManager().registerEvents(new RoundListener(rounds, loadouts), this);
 
         BgCommand command = new BgCommand(this, rounds, arenaStore, snapshots, settings,
                 protection, arenaStatus, gui);
@@ -90,3 +90,4 @@ public final class BattlegroundsCore extends JavaPlugin {
         if (rounds != null) rounds.disable();
     }
 }
+

@@ -93,6 +93,12 @@ public final class KitDefinition {
                 continue;
             }
             ItemStack stack = stackOf(entry, logger, "ffa.kit.armor");
+            if (stack != null && com.hizeric.battlegrounds.loadout.LoadoutService
+                    .armorSlotFor(stack.getType()) != index) {
+                logger.warning("ffa.kit.armor entry '" + stack.getType() + "' does not belong in slot "
+                        + slotName + "; skipped");
+                continue;
+            }
             if (stack != null) armor[index] = stack;
         }
 

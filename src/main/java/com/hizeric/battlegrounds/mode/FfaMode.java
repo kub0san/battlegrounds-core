@@ -109,14 +109,21 @@ public final class FfaMode implements GameMode {
 
     @Override
     public void onJoin(Round round, Player player) {
-        sessions.capture(player); // already captured at the gate; idempotent safety net
+        // Already captured at the gate; this is the idempotent safety net. A late persistence
+        // failure must abort the join, not hand out a kit over an unprotected inventory.
+        CaptureResult capture = sessions.capture(player);
+        if (capture == CaptureResult.BLOCKED_UNREADABLE || capture == CaptureResult.PERSIST_FAILED) {
+            throw new IllegalStateException("session could not be preserved for " + player.getUniqueId());
+        }
         countedDead.remove(player.getUniqueId());
         credits.register(player.getUniqueId());
         if (!loadouts.has(player.getUniqueId())) {
             loadouts.startPlayer(player.getUniqueId(), kits.freshBaseKit(), PurchasedEquipment.empty());
         }
         clearEffects(player);
-        loadouts.applyTo(player);
+        if (!loadouts.applyTo(player)) {
+            throw new IllegalStateException("loadout composition overflowed for " + player.getUniqueId());
+        }
         market.applyUpgrades(player);
         healFull(player);
     }
@@ -162,9 +169,18 @@ public final class FfaMode implements GameMode {
             // applyTo below overwrites the inventory contents regardless
         }
         clearEffects(player);
-        loadouts.applyTo(player);
+        if (!loadouts.applyTo(player)) {
+            throw new IllegalStateException("loadout composition overflowed on respawn for "
+                    + player.getUniqueId());
+        }
         market.applyUpgrades(player);
         healFull(player);
+    }
+
+    @Override
+    public void onPostRespawn(Player player) {
+        // A snapshot kept because the player was dead can only be completed now.
+        if (sessions.hasPending(player)) recoverPlayer(player);
     }
 
     @Override

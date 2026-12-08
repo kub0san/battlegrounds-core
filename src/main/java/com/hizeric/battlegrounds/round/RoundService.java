@@ -51,6 +51,8 @@ public final class RoundService {
     private final RestoreProgress progress;
     private final Round round = new Round(new RoundClock());
     private final Map<UUID, Location> respawnTargets = new HashMap<>();
+    /** Players being teleported into the arena by this plugin; the boundary guard exempts them. */
+    private final java.util.Set<UUID> pendingTeleports = new java.util.HashSet<>();
 
     private BukkitTask clockTask;
     private BukkitTask restoreTask;
@@ -73,6 +75,20 @@ public final class RoundService {
 
     public Round round() {
         return round;
+    }
+
+    public boolean isParticipant(Player player) {
+        return player != null && round.isParticipant(player.getUniqueId());
+    }
+
+    /** True while this plugin is teleporting the player into the arena. */
+    public boolean isPendingTeleport(Player player) {
+        return player != null && pendingTeleports.contains(player.getUniqueId());
+    }
+
+    /** The active arena footprint (for spatial policies), or null when none is configured. */
+    public ArenaRegion activeRegion() {
+        return arenaStore.region();
     }
 
     public void enable() {
@@ -225,18 +241,26 @@ public final class RoundService {
     public void endRound(EndReason reason) {
         RoundResult result = round.end(reason);
         if (result == null) return;
+        // A pending respawn screen must not send anyone back into the arena being restored:
+        // retarget every recorded respawn to the hub (consumed once).
+        Location hub = hub();
+        if (hub == null) respawnTargets.clear();
+        else respawnTargets.replaceAll((uuid, location) -> hub);
         // A mode callback must never wedge the round in RESTORING: isolate it, then restore.
         modeCallback("onRoundEnd", () -> mode.onRoundEnd(result));
         announce("<yellow>Round " + result.roundNumber() + " ended.");
         beginRestoreWorkflow();
     }
 
-    private void modeCallback(String what, Runnable action) {
+    /** Runs a mode callback; false means it threw (the caller decides what to roll back). */
+    private boolean modeCallback(String what, Runnable action) {
         try {
             action.run();
+            return true;
         } catch (RuntimeException exception) {
             plugin.getLogger().log(java.util.logging.Level.SEVERE,
                     "Game mode callback failed: " + what, exception);
+            return false;
         }
     }
 
@@ -295,7 +319,15 @@ public final class RoundService {
         }
         if (!allowed) return false;
         // Teleport first: a player must never count as deployed without reaching the arena.
-        if (!player.teleport(spawn)) {
+        // The boundary guard would otherwise read this as a non-participant entering.
+        boolean teleported;
+        pendingTeleports.add(uuid);
+        try {
+            teleported = player.teleport(spawn);
+        } finally {
+            pendingTeleports.remove(uuid);
+        }
+        if (!teleported) {
             message(player, "<red>Could not teleport you into the arena.");
             return false;
         }
@@ -309,7 +341,19 @@ public final class RoundService {
             warned = false;
             modeCallback("onRoundStart", () -> mode.onRoundStart(round));
         }
-        modeCallback("onJoin", () -> mode.onJoin(round, player));
+        if (!modeCallback("onJoin", () -> mode.onJoin(round, player))) {
+            // Never leave a player admitted without a valid FFA state (partial kit, open session).
+            if (round.leave(uuid)) {
+                modeCallback("onQuit", () -> mode.onQuit(round, player));
+            }
+            Location hub = hub();
+            if (hub != null) player.teleport(hub);
+            message(player, "<red>Your loadout could not be prepared; you were returned to the hub.");
+            // A round started only for this failed join has no roster left: end it so the arena
+            // is reconciled instead of staying occupied by an empty round.
+            if (started && round.participants().isEmpty()) endRound(EndReason.MODE);
+            return false;
+        }
         return true;
     }
 
@@ -356,17 +400,49 @@ public final class RoundService {
     /** Notifies the mode after a participant respawned (e.g. to reapply round equipment). */
     public void onRespawn(Player player) {
         if (player == null || !round.isParticipant(player.getUniqueId())) return;
-        modeCallback("onRespawn", () -> mode.onRespawn(round, player));
+        if (!modeCallback("onRespawn", () -> mode.onRespawn(round, player))) {
+            // A participant with a broken loadout must not keep playing with a partial kit.
+            message(player, "<red>Your loadout could not be reapplied; leaving the round.");
+            leave(player);
+        }
     }
 
+    /** Paper's post-respawn lifecycle: state reset is finished, so reapplication is safe. */
+    public void onPostRespawn(Player player) {
+        if (player == null) return;
+        if (round.isParticipant(player.getUniqueId())) {
+            onRespawn(player);
+        } else {
+            modeCallback("onPostRespawn", () -> mode.onPostRespawn(player));
+        }
+    }
+
+    /**
+     * The stored respawn destination, consumed exactly once. A target that outlived its round
+     * (round ended/restoring between the death and the respawn screen) is never honored: the
+     * player goes to the hub instead of into an arena that is restoring or already reopened.
+     */
     public Location respawnLocation(Player player) {
-        return player == null ? null : respawnTargets.remove(player.getUniqueId());
+        if (player == null) return null;
+        Location target = respawnTargets.remove(player.getUniqueId());
+        if (target == null) return null;
+        return round.state() == RoundState.RUNNING ? target : hub();
     }
 
     public void onJoin(Player player) {
         if (player == null) return;
         modeCallback("onServerJoin", () -> mode.onServerJoin(player));
         if (round.state() == RoundState.RESTORING) progress.add(player);
+        // A non-participant must not stand in a running round's arena (e.g. a server spawn that
+        // happens to be inside it); the movement guard only sees crossings, not join placement.
+        if (round.state() == RoundState.RUNNING && !round.isParticipant(player.getUniqueId())
+                && !player.hasPermission("battlegrounds.admin")) {
+            ArenaRegion running = arenaStore.region();
+            Location hub = hub();
+            if (running != null && hub != null && running.containsHorizontal(player.getLocation())) {
+                player.teleport(hub);
+            }
+        }
         // A player joining mid-restore (or after a failed restore, which stays frozen) may land
         // inside the frozen footprint, for example when the server spawn is in the arena.
         if (!protection.isRestoreInProgress()) return;
@@ -400,13 +476,15 @@ public final class RoundService {
         }
     }
 
-    public void reload() {
-        if (round.state() == RoundState.RUNNING || round.state() == RoundState.RESTORING) return;
+    /** Reloads config + arena store. Only safe while idle: nothing live can be swapped under a round. */
+    public boolean reload() {
+        if (round.state() != RoundState.IDLE) return false;
         plugin.reloadConfig();
         settings.set(PluginSettings.from(plugin.getConfig(), plugin.getLogger()));
         arenaStore.load();
         arenaStatus.refresh();
         protection.reload(loadSnapshot(arenaStore.activeMapId()));
+        return true;
     }
 
     // ------------------------------------------------------------------ helpers

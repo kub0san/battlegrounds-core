@@ -107,6 +107,95 @@ class PlayerSessionServiceTest {
     }
 
     @Test
+    void absorptionAndTotalExperienceRoundTrip() {
+        PlayerMock player = server.addPlayer();
+        player.setAbsorptionAmount(4.0);
+        player.setTotalExperience(123);
+        player.setLevel(7);
+
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+        player.setAbsorptionAmount(0);
+        player.setTotalExperience(0);
+
+        assertTrue(sessions.restore(player));
+        assertEquals(4.0, player.getAbsorptionAmount());
+        assertEquals(123, player.getTotalExperience());
+        assertEquals(7, player.getLevel());
+    }
+
+    @Test
+    void deadPlayerKeepsTheSnapshotUntilRespawn() {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 3));
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+        giveKit(player);
+        player.setHealth(0);
+
+        // Health/absorption cannot be applied while dead: the recovery copy must survive.
+        assertFalse(sessions.restore(player));
+        assertTrue(sessions.hasSnapshot(player.getUniqueId()));
+
+        player.respawn();
+        assertTrue(sessions.restore(player));
+        assertFalse(sessions.hasSnapshot(player.getUniqueId()));
+        assertEquals(Material.DIAMOND, player.getInventory().getItem(0).getType());
+        assertEquals(3, player.getInventory().getItem(0).getAmount());
+    }
+
+    @Test
+    void undeletableRecoveryFileIsNotReportedAsARestoredSession() throws Exception {
+        PlayerMock player = server.addPlayer();
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+        // Make the recovery file impossible to delete or tombstone (non-empty directory).
+        Path file = tempDir.resolve(player.getUniqueId() + ".yml");
+        Files.delete(file);
+        Files.createDirectory(file);
+        Files.writeString(file.resolve("keep.txt"), "x");
+        giveKit(player);
+
+        assertFalse(sessions.restore(player));
+        // Still pending: a restart must not apply a stale copy over newer player data.
+        assertTrue(sessions.hasSnapshot(player.getUniqueId()));
+    }
+
+    @Test
+    void versionThreeSnapshotStillDecodesAndRestores() throws Exception {
+        PlayerMock player = server.addPlayer();
+        String uuid = player.getUniqueId().toString();
+        String storage = String.join(",", java.util.Collections.nCopies(36, "-"));
+        String armor = "-,-,-,-";
+        String payload = String.join("\n", uuid, storage, armor, "", "", "0", "20.0", "20",
+                "0.0", "0.0", "0", "", "", "0", "0.0");
+        String checksum = java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        Files.writeString(tempDir.resolve(uuid + ".yml"), String.join("\n",
+                "version: 3",
+                "player: '" + uuid + "'",
+                "storage: '" + storage + "'",
+                "armor: '" + armor + "'",
+                "offhand: ''",
+                "cursor: ''",
+                "effects: ''",
+                "held-slot: 0",
+                "health: 20.0",
+                "food: 20",
+                "saturation: 0.0",
+                "exp: 0.0",
+                "level: 0",
+                "gamemode: ''",
+                "fire-ticks: 0",
+                "exhaustion: 0.0",
+                "checksum: '" + checksum + "'", ""));
+
+        PlayerSessionService reloaded = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+
+        assertTrue(reloaded.hasSnapshot(player.getUniqueId()));
+        assertTrue(reloaded.restore(player));
+        assertFalse(Files.exists(tempDir.resolve(uuid + ".yml")));
+    }
+
+    @Test
     void corruptSnapshotBlocksRecaptureAndIsRetained() throws Exception {
         PlayerMock player = server.addPlayer();
         Path file = tempDir.resolve(player.getUniqueId() + ".yml");

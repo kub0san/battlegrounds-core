@@ -282,8 +282,7 @@ public final class BgCommand implements BasicCommand {
             msg(sender, "<red>Set pos1 and pos2 in the same world first.");
             return;
         }
-        arenaStore.setRegion(arenaStore.activeMapId(), a.world(), a.position(), b.position());
-        if (!arenaStore.save()) {
+        if (!arenaStore.setRegion(arenaStore.activeMapId(), a.world(), a.position(), b.position())) {
             msg(sender, "<red>Could not save arena.yml.");
             return;
         }
@@ -295,11 +294,17 @@ public final class BgCommand implements BasicCommand {
         if (!requireAdmin(sender)) return;
         Player player = playerSender(sender);
         if (player == null || blockedWhileLive(sender)) return;
-        arenaStore.setSpawn(arenaStore.activeMapId(), player.getLocation());
-        if (!arenaStore.save()) {
+        ArenaRegion region = arenaStore.region();
+        Location at = player.getLocation();
+        if (region == null || !region.contains(at)) {
+            msg(sender, "<red>The deploy spawn must be inside the arena region (same world and bounds).");
+            return;
+        }
+        if (!arenaStore.setSpawn(arenaStore.activeMapId(), at)) {
             msg(sender, "<red>Could not save arena.yml.");
             return;
         }
+        arenaStatus.invalidate();
         msg(sender, "<green>Deploy spawn saved.");
     }
 
@@ -322,8 +327,10 @@ public final class BgCommand implements BasicCommand {
 
     private void reload(CommandSender sender) {
         if (!requireAdmin(sender)) return;
-        if (blockedWhileLive(sender)) return;
-        rounds.reload();
+        if (!rounds.reload()) {
+            msg(sender, "<red>Reload is only allowed while the arena is idle.");
+            return;
+        }
         msg(sender, "<green>Reloaded.");
     }
 

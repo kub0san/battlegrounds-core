@@ -99,6 +99,9 @@ public final class LoadoutService {
      * Min-rule reconciliation: authoritative consumable counts become
      * {@code min(authoritative, live)} per signature, decrementing the purchased bucket first.
      * Consumption/dropping/storing can only lower counts; pickups can never raise them.
+     *
+     * <p>Live totals include the cursor and armor contents: an item held on the cursor is still
+     * owned, and leaving it out would silently delete its count when the cursor is cleared.</p>
      */
     public void reconcileConsumables(Player player) {
         if (player == null) return;
@@ -107,7 +110,13 @@ public final class LoadoutService {
         Map<ItemStack, Integer> live = new HashMap<>();
         PlayerInventory inventory = player.getInventory();
         for (ItemStack stack : inventory.getStorageContents()) addLive(live, stack);
+        for (ItemStack stack : inventory.getArmorContents()) addLive(live, stack);
         addLive(live, inventory.getItemInOffHand());
+        try {
+            addLive(live, player.getItemOnCursor());
+        } catch (RuntimeException ignored) {
+            // no cursor on this player double; the rest of the inventory still counts
+        }
 
         reconcileBucket(state.purchased().consumableCounts(), state.baseKit().consumableCounts(), live);
         reconcileBucket(state.baseKit().consumableCounts(), Map.of(), live);
@@ -199,10 +208,6 @@ public final class LoadoutService {
         return false;
     }
 
-    public static boolean isArmorMaterial(Material material) {
-        return armorSlotFor(material) >= 0;
-    }
-
     /**
      * Armor index using Bukkit's armor-contents order (0=feet, 1=legs, 2=chest, 3=head),
      * or -1 when the material is not equippable armor. Elytra count as chestplate.
@@ -243,6 +248,13 @@ public final class LoadoutService {
         for (int i = 0; i < newArmor.length; i++) {
             if (newArmor[i] != null && newArmor[i].getType().isAir()) newArmor[i] = null;
         }
+        // Validate the complete composed result before mutating: a valid arrangement can still
+        // overflow once consumables are placed, and that must not silently drop items.
+        RoundPlayerState probe = state.copy();
+        replaceArray(probe.purchased().arrangementStorage(), newStorage);
+        replaceArray(probe.purchased().arrangementArmor(), newArmor);
+        probe.purchased().arrangementOffhand(offhand);
+        if (compose(probe).overflow()) return false;
         replaceArray(purchased.arrangementStorage(), newStorage);
         replaceArray(purchased.arrangementArmor(), newArmor);
         purchased.arrangementOffhand(

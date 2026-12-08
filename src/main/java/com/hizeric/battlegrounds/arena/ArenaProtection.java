@@ -84,10 +84,6 @@ public final class ArenaProtection implements Listener {
                 : (x, y, z) -> !ArenaSnapshot.isAir(snapshot.stateAt(x, y, z));
     }
 
-    public void clearPlayerPlaced() {
-        playerPlaced.clear();
-    }
-
     /**
      * Freezes arena mutations for the whole restore/verification window. Deliberately independent
      * of the protection toggle and the admin bypass.

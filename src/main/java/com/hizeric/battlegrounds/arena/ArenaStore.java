@@ -151,7 +151,7 @@ public final class ArenaStore {
         return false;
     }
 
-    public void setRegion(String mapId, World world, BlockPosition min, BlockPosition max) {
+    public boolean setRegion(String mapId, World world, BlockPosition min, BlockPosition max) {
         ArenaMap existing = maps.map(mapId);
         if (existing != null && (!existing.region().min().equals(new BlockPosition(
                 Math.min(min.x(), max.x()), Math.min(min.y(), max.y()), Math.min(min.z(), max.z())))
@@ -171,15 +171,35 @@ public final class ArenaStore {
                 spawn = null;
             }
         }
-        maps.put(mapId, new ArenaRegion(world.getUID(), world.getName(), min, max), spawn);
+        return persistOrRevert(mapId, new ArenaRegion(world.getUID(), world.getName(), min, max), spawn);
     }
 
-    public void setSpawn(String mapId, Location spawn) {
+    public boolean setSpawn(String mapId, Location spawn) {
         ArenaMap map = maps.map(mapId);
         if (map == null) {
             plugin.getLogger().warning("Cannot set spawn: no arena map '" + mapId + "'");
-            return;
+            return false;
         }
-        maps.put(mapId, map.region(), spawn);
+        return persistOrRevert(mapId, map.region(), spawn);
+    }
+
+    /**
+     * Applies the change in memory, persists it, and reverts to the previous state when the save
+     * fails, so memory and disk never disagree.
+     */
+    private boolean persistOrRevert(String mapId, ArenaRegion region, Location spawn) {
+        ArenaMap previous = maps.map(mapId);
+        String activeBefore = maps.activeId();
+        maps.put(mapId, region, spawn);
+        if (save()) return true;
+        if (previous == null) {
+            maps.put(mapId, null, null);
+        } else {
+            maps.put(mapId, previous.region(), previous.spawn());
+        }
+        maps.setActive(activeBefore);
+        plugin.getLogger().warning("Could not persist arena map '" + mapId
+                + "'; the previous configuration is still in effect");
+        return false;
     }
 }

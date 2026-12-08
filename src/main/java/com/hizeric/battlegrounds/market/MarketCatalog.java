@@ -22,6 +22,8 @@ public final class MarketCatalog {
 
     /** Offers beyond this count fail the whole catalogue closed (see {@link #from}). */
     public static final int MAX_OFFERS = 36;
+    /** Hard cap for one max-health upgrade (the vanilla attribute ceiling is 1024). */
+    public static final double MAX_UPGRADE_AMOUNT = 1024.0;
 
     private final List<MarketOffer> offers;
     private final Map<String, MarketOffer> byId;
@@ -142,9 +144,10 @@ public final class MarketCatalog {
         String type = entry.get("type") == null ? "item" : String.valueOf(entry.get("type")).trim();
         if (type.equalsIgnoreCase("max-health")) {
             double amount = doubleValue(entry.get("upgrade-amount"), 0);
-            if (!(amount > 0)) {
+            // Finite and bounded: +Infinity or a huge value would make one purchase unbeatable.
+            if (!Double.isFinite(amount) || !(amount > 0) || amount > MAX_UPGRADE_AMOUNT) {
                 logger.warning("ffa.market offer '" + id + "' is a max-health upgrade without a "
-                        + "positive upgrade-amount; skipped");
+                        + "finite upgrade-amount in (0, " + MAX_UPGRADE_AMOUNT + "]; skipped");
                 return null;
             }
             return MarketOffer.maxHealth(id, material, amount, name, lore, price, maxPurchases);

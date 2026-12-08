@@ -27,12 +27,4 @@ public final class ArenaMap {
     public Location spawn() {
         return spawn == null ? null : spawn.clone();
     }
-
-    public ArenaMap withRegion(ArenaRegion region) {
-        return new ArenaMap(id, region, spawn);
-    }
-
-    public ArenaMap withSpawn(Location spawn) {
-        return new ArenaMap(id, region, spawn);
-    }
 }

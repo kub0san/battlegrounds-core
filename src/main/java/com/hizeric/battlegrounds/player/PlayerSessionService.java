@@ -49,19 +49,22 @@ public final class PlayerSessionService {
         PERSIST_FAILED
     }
 
-    private static final int FORMAT_VERSION = 3;
+    /** v4 adds absorption and total experience; v2/v3 files still decode with defaults. */
+    private static final int FORMAT_VERSION = 4;
 
     private record Snapshot(ItemStack[] storage, ItemStack[] armor, ItemStack offhand,
                             ItemStack cursor, java.util.List<org.bukkit.potion.PotionEffect> effects,
                             int heldSlot, double health, int foodLevel, float saturation,
                             float exp, int level, GameMode gameMode, int fireTicks,
-                            float exhaustion) {
+                            float exhaustion, double absorption, int totalExperience) {
     }
 
     private final Path directory;
     private final Logger logger;
     private final Map<UUID, Snapshot> snapshots = new HashMap<>();
     private final Set<UUID> blocked = new HashSet<>();
+    /** Snapshots already applied to a dead player; only health/absorption remain after respawn. */
+    private final Set<UUID> appliedWhileDead = new HashSet<>();
     // Test seam: lets tests observe/replace the saveData() handoff (MockBukkit cannot save).
     private java.util.function.Consumer<Player> saveOperation = Player::saveData;
 
@@ -112,15 +115,29 @@ public final class PlayerSessionService {
     }
 
     /**
-     * Restores and consumes the preserved state. The snapshot is claimed first, applied, handed
-     * off durably via {@code saveData()}, and only then consumed. Any failure retains the
-     * snapshot (and its file) and returns false. A second call is a no-op returning false.
+     * Restores and consumes the preserved state. The snapshot is applied, handed off durably via
+     * {@code saveData()}, and only then consumed. Any failure retains the snapshot (and its
+     * file) and returns false. A dead player keeps its snapshot: everything except health and
+     * absorption is applied once, and {@link #restore} completes after respawn. A second call
+     * while pending never re-applies the inventory over newer changes.
      */
     public synchronized boolean restore(Player player) {
         if (player == null) return false;
         UUID uuid = player.getUniqueId();
-        Snapshot snapshot = snapshots.remove(uuid);
+        Snapshot snapshot = snapshots.get(uuid);
         if (snapshot == null) return false;
+        if (player.isDead()) {
+            if (appliedWhileDead.add(uuid)) {
+                try {
+                    apply(player, snapshot);
+                } catch (RuntimeException exception) {
+                    appliedWhileDead.remove(uuid);
+                    logger.log(Level.SEVERE, "Failed restoring preserved state for " + uuid
+                            + " (dead player); snapshot retained for recovery", exception);
+                }
+            }
+            return false;
+        }
         try {
             apply(player, snapshot);
             try {
@@ -137,12 +154,16 @@ public final class PlayerSessionService {
                         + "; restored state will rely on the normal player-data save");
             }
         } catch (RuntimeException exception) {
-            snapshots.put(uuid, snapshot);
             logger.log(Level.SEVERE, "Failed restoring preserved state for " + uuid
                     + "; snapshot retained for recovery", exception);
             return false;
         }
-        deleteFile(uuid);
+        // The state is restored, but the recovery copy must be gone too: a stale file applied on
+        // the next restart would overwrite newer player data. Report failure and keep the
+        // snapshot pending if it cannot be consumed.
+        if (!deleteFile(uuid)) return false;
+        snapshots.remove(uuid);
+        appliedWhileDead.remove(uuid);
         return true;
     }
 
@@ -182,7 +203,9 @@ public final class PlayerSessionService {
                 player.getLevel(),
                 player.getGameMode(),
                 Math.max(0, player.getFireTicks()), // negative means "not burning"
-                player.getExhaustion());
+                player.getExhaustion(),
+                player.getAbsorptionAmount(),
+                player.getTotalExperience());
     }
 
     private void apply(Player player, Snapshot snapshot) {
@@ -218,11 +241,14 @@ public final class PlayerSessionService {
             double health = snapshot.health();
             if (!(health > 0)) health = 1.0;
             player.setHealth(Math.min(maxHealth, health));
+            // Respawn resets absorption, so it is only meaningful once the player is alive.
+            player.setAbsorptionAmount(Math.max(0.0, snapshot.absorption()));
         }
         player.setFoodLevel(Math.max(0, Math.min(20, snapshot.foodLevel())));
         player.setSaturation(Math.max(0.0f, snapshot.saturation()));
         player.setLevel(Math.max(0, snapshot.level()));
         player.setExp(Math.max(0.0f, Math.min(1.0f, snapshot.exp())));
+        player.setTotalExperience(Math.max(0, snapshot.totalExperience()));
         player.setFireTicks(Math.max(0, snapshot.fireTicks()));
         player.setExhaustion(Math.max(0.0f, snapshot.exhaustion()));
         if (snapshot.gameMode() != null) player.setGameMode(snapshot.gameMode());
@@ -286,10 +312,12 @@ public final class PlayerSessionService {
         config.set("gamemode", gamemode);
         config.set("fire-ticks", snapshot.fireTicks());
         config.set("exhaustion", snapshot.exhaustion());
+        config.set("absorption", snapshot.absorption());
+        config.set("total-experience", snapshot.totalExperience());
         config.set("checksum", checksum(payload(uuid.toString(), storage, armor, offhand, cursor,
                 snapshot.heldSlot(), snapshot.health(), snapshot.foodLevel(), snapshot.saturation(),
                 snapshot.exp(), snapshot.level(), gamemode, effects, snapshot.fireTicks(),
-                snapshot.exhaustion())));
+                snapshot.exhaustion(), snapshot.absorption(), snapshot.totalExperience())));
 
         Path tmp = directory.resolve(uuid + ".yml.tmp");
         Path dest = fileFor(uuid);
@@ -314,7 +342,7 @@ public final class PlayerSessionService {
 
     private Snapshot decode(YamlConfiguration config, UUID expectedUuid) {
         int version = config.getInt("version", -1);
-        if (version != 2 && version != FORMAT_VERSION) {
+        if (version != 2 && version != 3 && version != FORMAT_VERSION) {
             throw new IllegalStateException("unsupported snapshot version " + version);
         }
         String storage = config.getString("storage", "");
@@ -325,6 +353,8 @@ public final class PlayerSessionService {
         String effects = "";
         int fireTicks = 0;
         float exhaustion = 0.0f;
+        double absorption = 0.0;
+        int totalExperience = 0;
         int held = config.getInt("held-slot", 0);
         double health = config.getDouble("health", 20.0);
         int food = config.getInt("food", 20);
@@ -332,7 +362,7 @@ public final class PlayerSessionService {
         float exp = (float) config.getDouble("exp", 0.0);
         int level = config.getInt("level", 0);
         String modeName = config.getString("gamemode", "");
-        if (version == FORMAT_VERSION) {
+        if (version >= 3) {
             String player = config.getString("player", "");
             if (!expectedUuid.toString().equals(player)) {
                 throw new IllegalStateException("snapshot player does not match its filename");
@@ -341,7 +371,17 @@ public final class PlayerSessionService {
             effects = config.getString("effects", "");
             fireTicks = config.getInt("fire-ticks", 0);
             exhaustion = (float) config.getDouble("exhaustion", 0.0);
-            String payload = payload(player, storage, armor, offhand, cursor, held, health, food,
+            if (version >= 4) {
+                absorption = config.getDouble("absorption", 0.0);
+                totalExperience = config.getInt("total-experience", 0);
+            }
+            // v3 files were written before absorption/total-experience existed: their checksum
+            // covers only the v3 payload, so each version must be verified with its own shape.
+            String payload = version >= 4
+                    ? payload(player, storage, armor, offhand, cursor, held, health, food,
+                    saturation, exp, level, modeName, effects, fireTicks, exhaustion,
+                    absorption, totalExperience)
+                    : payload(player, storage, armor, offhand, cursor, held, health, food,
                     saturation, exp, level, modeName, effects, fireTicks, exhaustion);
             if (!checksum(payload).equals(expected)) {
                 throw new IllegalStateException("snapshot checksum mismatch (corrupt or partial write)");
@@ -358,7 +398,8 @@ public final class PlayerSessionService {
                 || offhandStacks.length > 1 || cursorStacks.length > 1) {
             throw new IllegalStateException("snapshot inventory has unexpected shape");
         }
-        validateScalars(held, health, food, saturation, exp, level, fireTicks, exhaustion);
+        validateScalars(held, health, food, saturation, exp, level, fireTicks, exhaustion,
+                absorption, totalExperience);
         GameMode gameMode = null;
         if (modeName != null && !modeName.isBlank()) {
             gameMode = GameMode.valueOf(modeName); // invalid names fail closed (blocked)
@@ -369,27 +410,32 @@ public final class PlayerSessionService {
                 offhandStacks.length == 0 ? null : offhandStacks[0],
                 cursorStacks.length == 0 ? null : cursorStacks[0],
                 decodeEffects(effects),
-                held, health, food, saturation, exp, level, gameMode, fireTicks, exhaustion);
+                held, health, food, saturation, exp, level, gameMode, fireTicks, exhaustion,
+                absorption, totalExperience);
     }
 
     private static void validateScalars(int held, double health, int food, float saturation,
-                                        float exp, int level, int fireTicks, float exhaustion) {
+                                        float exp, int level, int fireTicks, float exhaustion,
+                                        double absorption, int totalExperience) {
         boolean ok = held >= 0 && held <= 8
                 && Double.isFinite(health) && health >= 0 && health <= 2048
                 && food >= 0 && food <= 20
                 && Float.isFinite(saturation) && saturation >= 0 && saturation <= 20
                 && Float.isFinite(exp) && exp >= 0 && exp <= 1
                 && level >= 0 && fireTicks >= 0
-                && Float.isFinite(exhaustion) && exhaustion >= 0;
+                && Float.isFinite(exhaustion) && exhaustion >= 0
+                && Double.isFinite(absorption) && absorption >= 0 && absorption <= 2048
+                && totalExperience >= 0;
         if (!ok) {
             throw new IllegalStateException("snapshot scalar out of range: held=" + held
                     + " health=" + health + " food=" + food + " saturation=" + saturation
                     + " exp=" + exp + " level=" + level + " fireTicks=" + fireTicks
-                    + " exhaustion=" + exhaustion);
+                    + " exhaustion=" + exhaustion + " absorption=" + absorption
+                    + " totalExperience=" + totalExperience);
         }
     }
 
-    /** Canonical checksum input: every persisted snapshot field, scalars in Java string form. */
+    /** Canonical v3 checksum input (kept verbatim so existing snapshots still verify). */
     private static String payload(String player, String storage, String armor, String offhand,
                                   String cursor, int held, double health, int food,
                                   float saturation, float exp, int level, String gamemode,
@@ -398,6 +444,19 @@ public final class PlayerSessionService {
                 String.valueOf(held), String.valueOf(health), String.valueOf(food),
                 String.valueOf(saturation), String.valueOf(exp), String.valueOf(level),
                 gamemode, effects, String.valueOf(fireTicks), String.valueOf(exhaustion));
+    }
+
+    /** Canonical v4 checksum input: every persisted snapshot field, scalars in Java string form. */
+    private static String payload(String player, String storage, String armor, String offhand,
+                                  String cursor, int held, double health, int food,
+                                  float saturation, float exp, int level, String gamemode,
+                                  String effects, int fireTicks, float exhaustion,
+                                  double absorption, int totalExperience) {
+        return String.join("\n", player, storage, armor, offhand, cursor,
+                String.valueOf(held), String.valueOf(health), String.valueOf(food),
+                String.valueOf(saturation), String.valueOf(exp), String.valueOf(level),
+                gamemode, effects, String.valueOf(fireTicks), String.valueOf(exhaustion),
+                String.valueOf(absorption), String.valueOf(totalExperience));
     }
 
     private static String encodeEffects(java.util.List<org.bukkit.potion.PotionEffect> effects) {
@@ -474,18 +533,21 @@ public final class PlayerSessionService {
         return directory.resolve(uuid + ".yml");
     }
 
-    private void deleteFile(UUID uuid) {
+    /** @return true when the recovery copy is gone (deleted or tombstoned) */
+    private boolean deleteFile(UUID uuid) {
         try {
-            if (Files.deleteIfExists(fileFor(uuid))) return;
+            if (Files.deleteIfExists(fileFor(uuid))) return true;
             // Not deleted (or never written): replace with a consumed tombstone so a later
             // startup can never resurrect this already-restored snapshot.
             YamlConfiguration tombstone = new YamlConfiguration();
             tombstone.set("consumed", true);
             tombstone.save(fileFor(uuid).toFile());
+            return true;
         } catch (IOException exception) {
             logger.log(Level.SEVERE, "Restored " + uuid + " but could not delete or tombstone its "
-                    + "snapshot file in " + directory + "; delete " + fileFor(uuid).toFile()
-                    + " manually so it cannot be applied twice", exception);
+                    + "snapshot file in " + directory + "; it stays pending and must be removed by hand: "
+                    + fileFor(uuid).toFile(), exception);
+            return false;
         }
     }
 

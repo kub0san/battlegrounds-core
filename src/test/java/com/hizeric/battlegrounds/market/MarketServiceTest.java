@@ -155,4 +155,38 @@ class MarketServiceTest {
         assertEquals(0, harness.market.purchaseCount(player.getUniqueId(), "golden_apple"));
         assertEquals(0, harness.credits.balance(player.getUniqueId()));
     }
+
+    @Test
+    void eatingFoodThenBuyingSomethingElseDoesNotReplenishTheFood() {
+        // Regression: a purchase rebuilds the inventory from authoritative counts, so the
+        // counts must be reconciled against live items first.
+        int before = countInInventory(Material.COOKED_BEEF);
+        assertTrue(before >= 2, "the default kit starts with cooked beef");
+
+        // The player eats two cooked beef.
+        ItemStack beef = findStack(Material.COOKED_BEEF);
+        beef.setAmount(beef.getAmount() - 2);
+
+        harness.credits.award(player.getUniqueId(), 100);
+        assertEquals(PurchaseResult.SUCCESS, harness.market.purchase(player, "arrows"));
+
+        assertEquals(before - 2, countInInventory(Material.COOKED_BEEF));
+        assertEquals(before - 2,
+                harness.loadouts.consumableCount(player.getUniqueId(), Material.COOKED_BEEF));
+    }
+
+    private ItemStack findStack(Material material) {
+        for (ItemStack stack : player.getInventory().getStorageContents()) {
+            if (stack != null && stack.getType() == material) return stack;
+        }
+        throw new AssertionError("missing " + material);
+    }
+
+    private int countInInventory(Material material) {
+        int total = 0;
+        for (ItemStack stack : player.getInventory().getStorageContents()) {
+            if (stack != null && stack.getType() == material) total += stack.getAmount();
+        }
+        return total;
+    }
 }

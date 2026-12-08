@@ -91,6 +91,9 @@ public final class MarketService {
         if (!credits.isRegistered(uuid) || credits.balance(uuid) < offer.price()) {
             return PurchaseResult.UNAFFORDABLE;
         }
+        // Reconcile first: rebuilds come from authoritative counts, so eating/dropping since the
+        // last rebuild must be reflected before anything is recomposed (else it replenishes).
+        loadouts.reconcileConsumables(player);
         RoundPlayerState current = loadouts.state(uuid).orElse(null);
         if (current == null) return PurchaseResult.NO_SPACE;
 
@@ -106,6 +109,7 @@ public final class MarketService {
             }
             if (!loadouts.fits(proposed)) return PurchaseResult.NO_SPACE;
         } else {
+            if (maxHealthOf(player) == null) return PurchaseResult.NO_SPACE;
             int level = proposed.upgrades().getOrDefault(offer.id(), 0) + 1;
             proposed.upgrades().put(offer.id(), level);
         }
@@ -115,7 +119,12 @@ public final class MarketService {
         counts.computeIfAbsent(uuid, k -> new HashMap<>()).merge(offer.id(), 1, Integer::sum);
         loadouts.replaceState(uuid, proposed);
         if (offer.kind() == MarketOffer.Kind.ITEM) {
-            loadouts.applyTo(player);
+            if (!loadouts.applyTo(player)) {
+                // fits() was validated on the same composition; a failure here means a partial
+                // projection. Reapply is best effort; the authoritative state stays complete.
+                plugin.getLogger().warning("Purchased loadout for " + uuid
+                        + " could not be fully projected into the inventory");
+            }
         } else {
             applyUpgrades(player, catalog);
         }

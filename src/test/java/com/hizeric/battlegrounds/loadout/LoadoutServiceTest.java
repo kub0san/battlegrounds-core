@@ -86,6 +86,31 @@ class LoadoutServiceTest {
     }
 
     @Test
+    void cursorHeldConsumableStillCountsAndIsReplacedOnce() {
+        PlayerMock mock = server.addPlayer();
+        loadouts.startPlayer(mock.getUniqueId(), baseWithSwordAndArrows(),
+                PurchasedEquipment.empty());
+        loadouts.applyTo(mock);
+
+        // While a GUI is open the whole arrow stack can sit on the cursor.
+        mock.getInventory().remove(Material.ARROW);
+        mock.setItemOnCursor(stack(Material.ARROW, 16));
+
+        // Excluding the cursor would silently delete these 16 arrows here.
+        loadouts.reconcileConsumables(mock);
+        assertEquals(16, loadouts.consumableCount(mock.getUniqueId(), Material.ARROW));
+
+        // The cursor is cleared on close; the count must place the arrows back exactly once.
+        mock.setItemOnCursor(null);
+        assertTrue(loadouts.applyTo(mock));
+        int total = 0;
+        for (ItemStack stack : mock.getInventory().getStorageContents()) {
+            if (stack != null && stack.getType() == Material.ARROW) total += stack.getAmount();
+        }
+        assertEquals(16, total);
+    }
+
+    @Test
     void arrangementCommitConservesPurchasedDurablesOnly() {
         ItemStack[] purchasedStorage = new ItemStack[36];
         purchasedStorage[3] = stack(Material.SHIELD, 1);

@@ -37,6 +37,13 @@ public interface GameMode {
     default void onRespawn(Round round, Player player) {
     }
 
+    /**
+     * A player finished Paper's respawn lifecycle outside a round. Used to complete a session
+     * recovery that could not restore health while the player was dead.
+     */
+    default void onPostRespawn(Player player) {
+    }
+
     /** Last chance to restore player state and release round state on plugin shutdown. */
     default void onDisable() {
     }

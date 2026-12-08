@@ -3,13 +3,18 @@ package com.hizeric.battlegrounds.round;
 import com.hizeric.battlegrounds.arena.ArenaReadiness;
 import com.hizeric.battlegrounds.arena.ArenaStatus;
 import com.hizeric.battlegrounds.arena.BlockPosition;
+import com.hizeric.battlegrounds.config.PluginSettings;
+import com.hizeric.battlegrounds.kit.KitDefinition;
 import com.hizeric.battlegrounds.mode.GameMode;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.inventory.ItemStack;
 import net.kyori.adventure.text.Component;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -346,6 +351,101 @@ class RoundServiceTest {
 
         assertEquals(RoundState.LOCKED, service.round().state());
         assertTrue(harness.protection.isRestoreInProgress());
+    }
+
+    @Test
+    void respawnTargetIsHonoredDuringTheRound() {
+        harness.service.join(harness.player);
+        assertTrue(harness.service.onDeath(harness.player, null));
+
+        Location target = harness.service.respawnLocation(harness.player);
+
+        org.junit.jupiter.api.Assertions.assertNotNull(target);
+        assertEquals("arena", target.getWorld().getName());
+    }
+
+    @Test
+    void staleRespawnTargetIsReplacedByTheHub() {
+        harness.service.join(harness.player);
+        harness.service.onDeath(harness.player, null);
+        harness.service.endRound(EndReason.ADMIN);
+
+        Location target = harness.service.respawnLocation(harness.player);
+
+        org.junit.jupiter.api.Assertions.assertNotNull(target);
+        assertEquals("hub", target.getWorld().getName());
+        // Consumed exactly once.
+        org.junit.jupiter.api.Assertions.assertNull(harness.service.respawnLocation(harness.player));
+    }
+
+    @Test
+    void failedLoadoutCompositionDoesNotAdmitThePlayer() {
+        PluginSettings defaults = PluginSettings.defaults();
+        ItemStack[] fullStorage = new ItemStack[36];
+        for (int i = 0; i < fullStorage.length; i++) fullStorage[i] = new ItemStack(Material.STONE, 64);
+        // 36 full stacks of a consumable plus an extra consumable cannot fit: composition fails.
+        KitDefinition overflowingKit = new KitDefinition(fullStorage, new ItemStack[4],
+                new ItemStack(Material.ARROW, 16));
+        harness.settings.set(new PluginSettings(defaults.roundDurationSeconds(),
+                defaults.roundWarningSeconds(), defaults.pauseWhenEmpty(),
+                defaults.protectionEnabled(), defaults.restoreMsPerTick(),
+                defaults.restoreBlocksPerTick(), defaults.restoreChunksPerTick(),
+                new Location(harness.hubWorld, 0, 64, 0), defaults.startingCredits(),
+                defaults.creditsPerKill(), overflowingKit, defaults.marketOffers(),
+                defaults.marketEnabled(), java.util.Set.of(Material.STONE, Material.ARROW)));
+
+        assertFalse(harness.service.join(harness.player));
+
+        assertFalse(harness.service.round().isParticipant(harness.player.getUniqueId()));
+        // The round started only for the failed join, so it is ended and reconciled.
+        assertEquals(RoundState.RESTORING, harness.service.round().state());
+        harness.restore.finish(false);
+        harness.service.tickRestore();
+        assertEquals(RoundState.IDLE, harness.service.round().state());
+    }
+
+    @Test
+    void participantCannotDropDurableRoundEquipmentButMayDropConsumables() {
+        harness.service.join(harness.player);
+        ItemStack sword = harness.player.getInventory().getItem(0);
+        org.bukkit.entity.Item swordDrop = harness.world.dropItem(
+                new Location(harness.world, 5, 65, 5), sword);
+        PlayerDropItemEvent durable = new PlayerDropItemEvent(harness.player, swordDrop);
+
+        harness.server.getPluginManager().callEvent(durable);
+        assertTrue(durable.isCancelled());
+
+        org.bukkit.entity.Item foodDrop = harness.world.dropItem(
+                new Location(harness.world, 5, 65, 5), new ItemStack(Material.COOKED_BEEF, 1));
+        PlayerDropItemEvent consumable = new PlayerDropItemEvent(harness.player, foodDrop);
+
+        harness.server.getPluginManager().callEvent(consumable);
+        assertFalse(consumable.isCancelled());
+    }
+
+    @Test
+    void participantCannotOpenAContainerInsideTheArena() {
+        harness.service.join(harness.player);
+        // MockBukkit's chest inventory does not report its block location; a real container
+        // inventory does, and that location is what the policy checks.
+        org.bukkit.inventory.InventoryHolder holder = () -> null;
+        org.bukkit.inventory.Inventory container =
+                new org.mockbukkit.mockbukkit.inventory.InventoryMock(holder, 27,
+                        org.bukkit.event.inventory.InventoryType.CHEST) {
+                    @Override
+                    public org.bukkit.Location getLocation() {
+                        return new Location(harness.world, 4, 62, 4);
+                    }
+                };
+        var view = new org.mockbukkit.mockbukkit.inventory.SimpleInventoryViewMock(
+                harness.player, container, harness.player.getInventory(),
+                org.bukkit.event.inventory.InventoryType.CHEST);
+        org.bukkit.event.inventory.InventoryOpenEvent event =
+                new org.bukkit.event.inventory.InventoryOpenEvent(view);
+
+        harness.server.getPluginManager().callEvent(event);
+
+        assertTrue(event.isCancelled());
     }
 
     @Test

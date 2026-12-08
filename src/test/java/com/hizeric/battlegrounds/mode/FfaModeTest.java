@@ -44,7 +44,7 @@ class FfaModeTest {
                 new java.util.ArrayList<org.bukkit.inventory.ItemStack>(), 7,
                 net.kyori.adventure.text.Component.text("died"),
                 false);
-        new com.hizeric.battlegrounds.round.RoundListener(harness.service).onDeath(event);
+        new com.hizeric.battlegrounds.round.RoundListener(harness.service, harness.loadouts).onDeath(event);
 
         // XP policy: round deaths neither drop orbs into the arena nor lose progress;
         // the original XP state is restored from the session snapshot on exit.

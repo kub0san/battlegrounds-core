@@ -45,7 +45,6 @@ public final class LoadoutEditorMenu {
     private final GuiService gui;
     private final Player player;
     private ChestGui chest;
-    private boolean committed;
 
     public LoadoutEditorMenu(GuiService gui, Player player) {
         this.gui = gui;
@@ -139,12 +138,13 @@ public final class LoadoutEditorMenu {
         ItemStack offhand = present(top.getItem(rowStart + OFFHAND_X));
 
         if (gui.loadouts().commitArrangement(player.getUniqueId(), storage, armor, offhand)) {
-            committed = true;
+            // Reconcile before dropping the cursor: anything held there still counts as owned.
+            gui.loadouts().reconcileConsumables(player);
             clearCursor();
             gui.loadouts().applyTo(player);
             GuiService.message(player, "<green>Loadout saved.");
         } else {
-            GuiService.message(player, "<red>That arrangement is not valid (items changed); discarded.");
+            GuiService.message(player, "<red>That arrangement is not valid (items changed or do not fit); discarded.");
         }
         player.closeInventory();
     }
@@ -156,10 +156,10 @@ public final class LoadoutEditorMenu {
 
     private void onClose(long menuToken) {
         gui.unregister(player, menuToken);
-        clearCursor();
-        // Discard-or-confirm: reconcile (min-rule; can only lower counts) then reapply the
-        // authoritative composition. Staged leaks into the real inventory are wiped.
+        // Reconciling first keeps cursor-held consumables in the count; then the cursor is
+        // cleared and the authoritative composition re-places everything exactly once.
         gui.loadouts().reconcileConsumables(player);
+        clearCursor();
         gui.loadouts().applyTo(player);
     }
 

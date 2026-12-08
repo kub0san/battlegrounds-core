@@ -35,10 +35,6 @@ public final class RoundPlayerState {
         return upgrades;
     }
 
-    public void replacePurchased(PurchasedEquipment purchased) {
-        this.purchased = Objects.requireNonNull(purchased, "purchased");
-    }
-
     public RoundPlayerState copy() {
         return new RoundPlayerState(baseKit.copy(), purchased.copy(), upgrades);
     }

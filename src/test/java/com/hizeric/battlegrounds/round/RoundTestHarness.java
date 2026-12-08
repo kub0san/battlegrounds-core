@@ -80,7 +80,7 @@ public final class RoundTestHarness {
         service = new RoundService(plugin, settings, store, snapshots, status, restore,
                 protection, mode, new RestoreProgress());
         market.bindRound(service::round);
-        server.getPluginManager().registerEvents(new RoundListener(service), plugin);
+        server.getPluginManager().registerEvents(new RoundListener(service, loadouts), plugin);
     }
 
     public RoundService emptyArenaService(Path tempDir) {
@@ -95,3 +95,4 @@ public final class RoundTestHarness {
         MockBukkit.unmock();
     }
 }
+

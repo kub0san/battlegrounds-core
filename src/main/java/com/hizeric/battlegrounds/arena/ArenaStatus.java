@@ -23,7 +23,9 @@ public class ArenaStatus {
     private Key cachedKey;
     private ArenaReadiness cached = ArenaReadiness.UNCONFIGURED;
 
-    private record Key(String mapId, java.util.UUID worldId, BlockPosition min, BlockPosition max) {
+    private record Key(String mapId, java.util.UUID worldId, BlockPosition min, BlockPosition max,
+                       String spawnWorld, double spawnX, double spawnY, double spawnZ,
+                       float spawnYaw, float spawnPitch) {
     }
 
     public ArenaStatus(ArenaStore maps, ArenaSnapshotStore snapshots) {
@@ -72,10 +74,12 @@ public class ArenaStatus {
                 });
         if (!result.valid()) return cached = ArenaReadiness.INVALID;
 
-        // A deploy point in another world would start a round that cannot accept players.
+        // A deploy point in another world, or outside the footprint, would start a round that
+        // cannot accept players (or drops them out of the arena).
         org.bukkit.Location spawn = map.spawn();
         if (spawn == null || spawn.getWorld() == null
-                || (region.worldId() != null && !region.worldId().equals(spawn.getWorld().getUID()))) {
+                || (region.worldId() != null && !region.worldId().equals(spawn.getWorld().getUID()))
+                || !region.contains(spawn)) {
             return cached = ArenaReadiness.INVALID;
         }
         return cached = ArenaReadiness.READY;
@@ -88,6 +92,11 @@ public class ArenaStatus {
 
     private static Key key(ArenaMap map) {
         ArenaRegion region = map.region();
-        return new Key(map.id(), region.worldId(), region.min(), region.max());
+        org.bukkit.Location spawn = map.spawn();
+        return new Key(map.id(), region.worldId(), region.min(), region.max(),
+                spawn == null || spawn.getWorld() == null ? null : spawn.getWorld().getName(),
+                spawn == null ? 0 : spawn.getX(), spawn == null ? 0 : spawn.getY(),
+                spawn == null ? 0 : spawn.getZ(), spawn == null ? 0 : spawn.getYaw(),
+                spawn == null ? 0 : spawn.getPitch());
     }
 }

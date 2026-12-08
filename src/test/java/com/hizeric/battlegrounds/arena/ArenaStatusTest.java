@@ -60,9 +60,34 @@ class ArenaStatusTest {
     @Test
     void readyOnlyWhenSnapshotMatchesTheRegion() throws IOException {
         store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
-        store.setSpawn("default", new org.bukkit.Location(world, 1, 64, 1));
+        store.setSpawn("default", new org.bukkit.Location(world, 1, 62, 1));
         snapshots.capture("default", store.region());
         assertEquals(ArenaReadiness.READY, status.refresh());
+    }
+
+    @Test
+    void deploySpawnOutsideTheRegionIsNotReady() throws IOException {
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        snapshots.capture("default", store.region());
+        // Same world, but outside the footprint: starting a round there would drop players out.
+        store.setSpawn("default", new org.bukkit.Location(world, 50, 64, 50));
+
+        assertEquals(ArenaReadiness.INVALID, status.refresh());
+    }
+
+    @Test
+    void movingTheSpawnInvalidatesCachedReadiness() throws IOException {
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        store.setSpawn("default", new org.bukkit.Location(world, 1, 62, 1));
+        snapshots.capture("default", store.region());
+        assertEquals(ArenaReadiness.READY, status.readiness());
+
+        store.setSpawn("default", new org.bukkit.Location(world, 2, 62, 2));
+
+        // The cache key includes the spawn, so readiness is recomputed rather than stale.
+        assertEquals(ArenaReadiness.READY, status.readiness());
+        store.setSpawn("default", new org.bukkit.Location(world, 50, 62, 50));
+        assertEquals(ArenaReadiness.INVALID, status.readiness());
     }
 
     @Test
