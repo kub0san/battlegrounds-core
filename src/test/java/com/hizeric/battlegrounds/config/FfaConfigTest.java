@@ -104,4 +104,33 @@ class FfaConfigTest {
         assertEquals(25, catalog.offers().get(0).price());
         assertTrue(catalog.find("freebie").isEmpty());
     }
+
+    @Test
+    void negativeMaxPurchasesIsRejectedNotUnlimited() {
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("ffa.market.offers", List.of(
+                Map.of("id", "good", "material", "STONE", "price", 25, "amount", 1),
+                Map.of("id", "typo-limit", "material", "DIRT", "price", 1, "amount", 1,
+                        "max-purchases", -1)));
+
+        MarketCatalog catalog = MarketCatalog.from(config, Logger.getLogger("test"));
+
+        assertEquals(1, catalog.offers().size());
+        assertTrue(catalog.find("typo-limit").isEmpty());
+    }
+
+    @Test
+    void unsafeOfferIdsAreRejected() {
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("ffa.market.offers", List.of(
+                Map.of("id", "good", "material", "STONE", "price", 25, "amount", 1),
+                Map.of("id", "Vitality", "material", "DIRT", "price", 1, "amount", 1),
+                Map.of("id", "bad id", "material", "DIRT", "price", 1, "amount", 1),
+                Map.of("id", "bad!", "material", "DIRT", "price", 1, "amount", 1)));
+
+        MarketCatalog catalog = MarketCatalog.from(config, Logger.getLogger("test"));
+
+        assertEquals(1, catalog.offers().size());
+        assertTrue(catalog.find("Vitality").isEmpty());
+    }
 }

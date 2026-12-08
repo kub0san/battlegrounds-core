@@ -129,35 +129,43 @@ public final class MarketService {
 
     /** Removes only battlegrounds-owned max-health modifiers and clamps health if needed. */
     public void removeUpgrades(Player player) {
-        if (player != null) removeUpgrades(player, catalog(), true);
+        if (player == null) return;
+        AttributeInstance attribute = maxHealthOf(player);
+        if (attribute == null) return;
+        removeOwnUpgrades(attribute);
+        if (!player.isDead() && player.getHealth() > attribute.getValue()) {
+            player.setHealth(attribute.getValue());
+        }
     }
 
     private void applyUpgrades(Player player, MarketCatalog catalog) {
         AttributeInstance attribute = maxHealthOf(player);
         if (attribute == null) return;
+        removeOwnUpgrades(attribute);
         UUID uuid = player.getUniqueId();
         for (MarketOffer offer : catalog.offers()) {
             if (offer.kind() != MarketOffer.Kind.MAX_HEALTH) continue;
-            NamespacedKey key = upgradeKey(offer.id());
-            attribute.removeModifier(key);
             int level = upgradeLevel(uuid, offer.id());
             if (level > 0) {
                 attribute.addModifier(new AttributeModifier(
-                        key, offer.upgradeAmount() * level, AttributeModifier.Operation.ADD_NUMBER));
+                        upgradeKey(offer.id()), offer.upgradeAmount() * level,
+                        AttributeModifier.Operation.ADD_NUMBER));
             }
         }
     }
 
-    private void removeUpgrades(Player player, MarketCatalog catalog, boolean clampHealth) {
-        AttributeInstance attribute = maxHealthOf(player);
-        if (attribute == null) return;
-        for (MarketOffer offer : catalog.offers()) {
-            if (offer.kind() == MarketOffer.Kind.MAX_HEALTH) {
-                attribute.removeModifier(upgradeKey(offer.id()));
+    /**
+     * Removes every modifier owned by this plugin (our namespace + {@code ffa_upgrade_}
+     * prefix), independent of the current catalog — so an offer deleted from the config
+     * can never strand its modifier, including on offline crash recovery.
+     */
+    private void removeOwnUpgrades(AttributeInstance attribute) {
+        for (AttributeModifier modifier : new java.util.ArrayList<>(attribute.getModifiers())) {
+            NamespacedKey key = modifier.getKey();
+            if (key.getNamespace().equalsIgnoreCase(plugin.getName())
+                    && key.getKey().startsWith("ffa_upgrade_")) {
+                attribute.removeModifier(modifier);
             }
-        }
-        if (clampHealth && !player.isDead() && player.getHealth() > attribute.getValue()) {
-            player.setHealth(attribute.getValue());
         }
     }
 

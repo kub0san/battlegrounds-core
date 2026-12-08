@@ -132,6 +132,20 @@ class MarketServiceTest {
     }
 
     @Test
+    void removeUpgradesCleansModifiersWhoseOfferWasRemovedFromConfig() {
+        var attribute = player.getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH);
+        // A modifier from a previous catalog (offer since deleted/renamed) — cleanup must
+        // find it by ownership (our namespace + key prefix), not by consulting the catalog.
+        var staleKey = new org.bukkit.NamespacedKey(harness.plugin, "ffa_upgrade_removed_offer");
+        attribute.addModifier(new org.bukkit.attribute.AttributeModifier(
+                staleKey, 6.0, org.bukkit.attribute.AttributeModifier.Operation.ADD_NUMBER));
+
+        harness.market.removeUpgrades(player);
+
+        assertEquals(null, attribute.getModifier(staleKey));
+    }
+
+    @Test
     void roundEndClearsPurchasesAndBalances() {
         harness.credits.award(player.getUniqueId(), 100);
         assertEquals(PurchaseResult.SUCCESS, harness.market.purchase(player, "golden_apple"));

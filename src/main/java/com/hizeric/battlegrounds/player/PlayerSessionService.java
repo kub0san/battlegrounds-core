@@ -49,17 +49,25 @@ public final class PlayerSessionService {
         PERSIST_FAILED
     }
 
-    private static final int FORMAT_VERSION = 2;
+    private static final int FORMAT_VERSION = 3;
 
     private record Snapshot(ItemStack[] storage, ItemStack[] armor, ItemStack offhand,
+                            ItemStack cursor, java.util.List<org.bukkit.potion.PotionEffect> effects,
                             int heldSlot, double health, int foodLevel, float saturation,
-                            float exp, int level, GameMode gameMode) {
+                            float exp, int level, GameMode gameMode, int fireTicks,
+                            float exhaustion) {
     }
 
     private final Path directory;
     private final Logger logger;
     private final Map<UUID, Snapshot> snapshots = new HashMap<>();
     private final Set<UUID> blocked = new HashSet<>();
+    // Test seam: lets tests observe/replace the saveData() handoff (MockBukkit cannot save).
+    private java.util.function.Consumer<Player> saveOperation = Player::saveData;
+
+    void setSaveOperationForTests(java.util.function.Consumer<Player> saveOperation) {
+        this.saveOperation = saveOperation;
+    }
 
     public PlayerSessionService(Path directory, Logger logger) {
         this.directory = directory;
@@ -116,7 +124,7 @@ public final class PlayerSessionService {
         try {
             apply(player, snapshot);
             try {
-                player.saveData();
+                saveOperation.accept(player);
             } catch (RuntimeException unavailable) {
                 // Test doubles (e.g. MockBukkit's UnimplementedOperationException) do not
                 // implement saveData; real Paper does. Degrade to the pre-handoff
@@ -154,25 +162,46 @@ public final class PlayerSessionService {
 
     private Snapshot captureOf(Player player) {
         PlayerInventory inventory = player.getInventory();
+        java.util.List<org.bukkit.potion.PotionEffect> effects = new java.util.ArrayList<>();
+        for (org.bukkit.potion.PotionEffect effect : player.getActivePotionEffects()) {
+            effects.add(new org.bukkit.potion.PotionEffect(effect.getType(), effect.getDuration(),
+                    effect.getAmplifier(), effect.isAmbient(), effect.hasParticles(),
+                    effect.hasIcon()));
+        }
         return new Snapshot(
                 cloneArray(inventory.getStorageContents()),
                 cloneArray(inventory.getArmorContents()),
                 copy(inventory.getItemInOffHand()),
+                copy(player.getItemOnCursor()),
+                effects,
                 inventory.getHeldItemSlot(),
                 player.getHealth(),
                 player.getFoodLevel(),
                 player.getSaturation(),
                 player.getExp(),
                 player.getLevel(),
-                player.getGameMode());
+                player.getGameMode(),
+                Math.max(0, player.getFireTicks()), // negative means "not burning"
+                player.getExhaustion());
     }
 
     private void apply(Player player, Snapshot snapshot) {
         PlayerInventory inventory = player.getInventory();
         try {
-            player.setItemOnCursor(null);
+            player.setItemOnCursor(copy(snapshot.cursor()));
         } catch (RuntimeException ignored) {
             // No cursor handling available (e.g. disconnecting); inventory below is authoritative.
+        }
+        // Restore the captured effect set exactly: round-granted effects (e.g. from market
+        // golden apples) must not leak out, and pre-round effects must come back.
+        for (org.bukkit.potion.PotionEffect active
+                : new java.util.ArrayList<>(player.getActivePotionEffects())) {
+            player.removePotionEffect(active.getType());
+        }
+        for (org.bukkit.potion.PotionEffect effect : snapshot.effects()) {
+            player.addPotionEffect(new org.bukkit.potion.PotionEffect(effect.getType(),
+                    effect.getDuration(), effect.getAmplifier(), effect.isAmbient(),
+                    effect.hasParticles(), effect.hasIcon()));
         }
         inventory.setStorageContents(cloneArray(snapshot.storage()));
         inventory.setArmorContents(cloneArray(snapshot.armor()));
@@ -194,6 +223,8 @@ public final class PlayerSessionService {
         player.setSaturation(Math.max(0.0f, snapshot.saturation()));
         player.setLevel(Math.max(0, snapshot.level()));
         player.setExp(Math.max(0.0f, Math.min(1.0f, snapshot.exp())));
+        player.setFireTicks(Math.max(0, snapshot.fireTicks()));
+        player.setExhaustion(Math.max(0.0f, snapshot.exhaustion()));
         if (snapshot.gameMode() != null) player.setGameMode(snapshot.gameMode());
     }
 
@@ -216,7 +247,7 @@ public final class PlayerSessionService {
                         Files.deleteIfExists(file);
                         continue;
                     }
-                    snapshots.put(uuid, decode(loaded));
+                    snapshots.put(uuid, decode(loaded, uuid));
                 } catch (RuntimeException exception) {
                     blocked.add(uuid);
                     logger.log(Level.SEVERE, "Preserved player snapshot " + file
@@ -235,19 +266,30 @@ public final class PlayerSessionService {
         String storage = encode(snapshot.storage());
         String armor = encode(snapshot.armor());
         String offhand = snapshot.offhand() == null ? "" : encode(new ItemStack[]{snapshot.offhand()});
+        String cursor = snapshot.cursor() == null ? "" : encode(new ItemStack[]{snapshot.cursor()});
+        String effects = encodeEffects(snapshot.effects());
+        String gamemode = snapshot.gameMode() == null ? "" : snapshot.gameMode().name();
         YamlConfiguration config = new YamlConfiguration();
         config.set("version", FORMAT_VERSION);
+        config.set("player", uuid.toString());
         config.set("storage", storage);
         config.set("armor", armor);
         config.set("offhand", offhand);
+        config.set("cursor", cursor);
+        config.set("effects", effects);
         config.set("held-slot", snapshot.heldSlot());
         config.set("health", snapshot.health());
         config.set("food", snapshot.foodLevel());
         config.set("saturation", snapshot.saturation());
         config.set("exp", snapshot.exp());
         config.set("level", snapshot.level());
-        config.set("gamemode", snapshot.gameMode() == null ? "" : snapshot.gameMode().name());
-        config.set("checksum", checksum(storage, armor, offhand));
+        config.set("gamemode", gamemode);
+        config.set("fire-ticks", snapshot.fireTicks());
+        config.set("exhaustion", snapshot.exhaustion());
+        config.set("checksum", checksum(payload(uuid.toString(), storage, armor, offhand, cursor,
+                snapshot.heldSlot(), snapshot.health(), snapshot.foodLevel(), snapshot.saturation(),
+                snapshot.exp(), snapshot.level(), gamemode, effects, snapshot.fireTicks(),
+                snapshot.exhaustion())));
 
         Path tmp = directory.resolve(uuid + ".yml.tmp");
         Path dest = fileFor(uuid);
@@ -270,46 +312,136 @@ public final class PlayerSessionService {
         }
     }
 
-    private Snapshot decode(YamlConfiguration config) {
+    private Snapshot decode(YamlConfiguration config, UUID expectedUuid) {
         int version = config.getInt("version", -1);
-        if (version != FORMAT_VERSION) {
+        if (version != 2 && version != FORMAT_VERSION) {
             throw new IllegalStateException("unsupported snapshot version " + version);
         }
         String storage = config.getString("storage", "");
         String armor = config.getString("armor", "");
         String offhand = config.getString("offhand", "");
         String expected = config.getString("checksum", "");
-        if (!checksum(storage, armor, offhand).equals(expected)) {
+        String cursor = "";
+        String effects = "";
+        int fireTicks = 0;
+        float exhaustion = 0.0f;
+        int held = config.getInt("held-slot", 0);
+        double health = config.getDouble("health", 20.0);
+        int food = config.getInt("food", 20);
+        float saturation = (float) config.getDouble("saturation", 0.0);
+        float exp = (float) config.getDouble("exp", 0.0);
+        int level = config.getInt("level", 0);
+        String modeName = config.getString("gamemode", "");
+        if (version == FORMAT_VERSION) {
+            String player = config.getString("player", "");
+            if (!expectedUuid.toString().equals(player)) {
+                throw new IllegalStateException("snapshot player does not match its filename");
+            }
+            cursor = config.getString("cursor", "");
+            effects = config.getString("effects", "");
+            fireTicks = config.getInt("fire-ticks", 0);
+            exhaustion = (float) config.getDouble("exhaustion", 0.0);
+            String payload = payload(player, storage, armor, offhand, cursor, held, health, food,
+                    saturation, exp, level, modeName, effects, fireTicks, exhaustion);
+            if (!checksum(payload).equals(expected)) {
+                throw new IllegalStateException("snapshot checksum mismatch (corrupt or partial write)");
+            }
+        } else if (!checksum(storage + "\n" + armor + "\n" + offhand).equals(expected)) {
+            // v2 legacy files (written before v3): item-only checksum, new fields default.
             throw new IllegalStateException("snapshot checksum mismatch (corrupt or partial write)");
         }
+        ItemStack[] storageStacks = decodeArray(storage);
+        ItemStack[] armorStacks = decodeArray(armor);
         ItemStack[] offhandStacks = decodeArray(offhand);
+        ItemStack[] cursorStacks = decodeArray(cursor);
+        if (storageStacks.length != 36 || armorStacks.length != 4
+                || offhandStacks.length > 1 || cursorStacks.length > 1) {
+            throw new IllegalStateException("snapshot inventory has unexpected shape");
+        }
+        validateScalars(held, health, food, saturation, exp, level, fireTicks, exhaustion);
         GameMode gameMode = null;
-        String modeName = config.getString("gamemode", "");
         if (modeName != null && !modeName.isBlank()) {
-            try {
-                gameMode = GameMode.valueOf(modeName);
-            } catch (IllegalArgumentException ignored) {
-                gameMode = null;
-            }
+            gameMode = GameMode.valueOf(modeName); // invalid names fail closed (blocked)
         }
         return new Snapshot(
-                decodeArray(storage),
-                decodeArray(armor),
-                offhandStacks == null || offhandStacks.length == 0 ? null : offhandStacks[0],
-                config.getInt("held-slot", 0),
-                config.getDouble("health", 20.0),
-                config.getInt("food", 20),
-                (float) config.getDouble("saturation", 0.0),
-                (float) config.getDouble("exp", 0.0),
-                config.getInt("level", 0),
-                gameMode);
+                storageStacks,
+                armorStacks,
+                offhandStacks.length == 0 ? null : offhandStacks[0],
+                cursorStacks.length == 0 ? null : cursorStacks[0],
+                decodeEffects(effects),
+                held, health, food, saturation, exp, level, gameMode, fireTicks, exhaustion);
     }
 
-    private static String checksum(String storage, String armor, String offhand) {
+    private static void validateScalars(int held, double health, int food, float saturation,
+                                        float exp, int level, int fireTicks, float exhaustion) {
+        boolean ok = held >= 0 && held <= 8
+                && Double.isFinite(health) && health >= 0 && health <= 2048
+                && food >= 0 && food <= 20
+                && Float.isFinite(saturation) && saturation >= 0 && saturation <= 20
+                && Float.isFinite(exp) && exp >= 0 && exp <= 1
+                && level >= 0 && fireTicks >= 0
+                && Float.isFinite(exhaustion) && exhaustion >= 0;
+        if (!ok) {
+            throw new IllegalStateException("snapshot scalar out of range: held=" + held
+                    + " health=" + health + " food=" + food + " saturation=" + saturation
+                    + " exp=" + exp + " level=" + level + " fireTicks=" + fireTicks
+                    + " exhaustion=" + exhaustion);
+        }
+    }
+
+    /** Canonical checksum input: every persisted snapshot field, scalars in Java string form. */
+    private static String payload(String player, String storage, String armor, String offhand,
+                                  String cursor, int held, double health, int food,
+                                  float saturation, float exp, int level, String gamemode,
+                                  String effects, int fireTicks, float exhaustion) {
+        return String.join("\n", player, storage, armor, offhand, cursor,
+                String.valueOf(held), String.valueOf(health), String.valueOf(food),
+                String.valueOf(saturation), String.valueOf(exp), String.valueOf(level),
+                gamemode, effects, String.valueOf(fireTicks), String.valueOf(exhaustion));
+    }
+
+    private static String encodeEffects(java.util.List<org.bukkit.potion.PotionEffect> effects) {
+        StringBuilder result = new StringBuilder();
+        for (org.bukkit.potion.PotionEffect effect : effects) {
+            if (result.length() > 0) result.append(';');
+            result.append(effect.getType().getKey()).append('|')
+                    .append(effect.getAmplifier()).append('|')
+                    .append(effect.getDuration()).append('|')
+                    .append(effect.isAmbient()).append('|')
+                    .append(effect.hasParticles()).append('|')
+                    .append(effect.hasIcon());
+        }
+        return result.toString();
+    }
+
+    private static java.util.List<org.bukkit.potion.PotionEffect> decodeEffects(String encoded) {
+        if (encoded == null || encoded.isBlank()) return java.util.List.of();
+        java.util.List<org.bukkit.potion.PotionEffect> result = new java.util.ArrayList<>();
+        for (String entry : encoded.split(";", -1)) {
+            String[] parts = entry.split("\\|", -1);
+            org.bukkit.NamespacedKey key = parts.length == 6
+                    ? org.bukkit.NamespacedKey.fromString(parts[0]) : null;
+            org.bukkit.potion.PotionEffectType type = key == null ? null
+                    : org.bukkit.Registry.POTION_EFFECT_TYPE.get(key);
+            if (type == null) {
+                throw new IllegalStateException("snapshot has unknown potion effect '" + entry + "'");
+            }
+            int amplifier = Integer.parseInt(parts[1]);
+            int duration = Integer.parseInt(parts[2]);
+            if (amplifier < 0 || duration < -1) {
+                throw new IllegalStateException("snapshot potion effect out of range");
+            }
+            result.add(new org.bukkit.potion.PotionEffect(type, duration, amplifier,
+                    Boolean.parseBoolean(parts[3]), Boolean.parseBoolean(parts[4]),
+                    Boolean.parseBoolean(parts[5])));
+        }
+        return result;
+    }
+
+    private static String checksum(String payload) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest((storage + "\n" + armor + "\n" + offhand)
-                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] hash = digest.digest(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(hash);
         } catch (NoSuchAlgorithmException exception) {
             throw new IllegalStateException("SHA-256 unavailable", exception);

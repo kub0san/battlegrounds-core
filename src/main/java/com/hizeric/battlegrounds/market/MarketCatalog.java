@@ -109,6 +109,13 @@ public final class MarketCatalog {
             logger.warning("ffa.market offer without a valid id; skipped");
             return null;
         }
+        // Ids double as modifier-key suffixes: restrict to a safe format so distinct ids
+        // can never sanitize into the same key.
+        if (!id.matches("[a-z0-9][a-z0-9_.-]*")) {
+            logger.warning("ffa.market offer id '" + id + "' is not a safe id "
+                    + "([a-z0-9][a-z0-9_.-]*); skipped");
+            return null;
+        }
         int price = intValue(entry.get("price"), -1);
         if (price < 0) {
             logger.warning("ffa.market offer '" + id + "' has no valid price (" + entry.get("price") + "); skipped");
@@ -125,7 +132,12 @@ public final class MarketCatalog {
         String name = entry.get("name") == null ? null : String.valueOf(entry.get("name"));
         List<String> lore = stringList(entry.get("lore"));
         int maxPurchases = intValue(entry.get("max-purchases"), 0);
-        if (maxPurchases < 0) maxPurchases = 0;
+        if (maxPurchases < 0) {
+            // 0 means unlimited, so a negative value must never silently become unlimited.
+            logger.warning("ffa.market offer '" + id + "' has negative max-purchases ("
+                    + entry.get("max-purchases") + "); skipped");
+            return null;
+        }
 
         String type = entry.get("type") == null ? "item" : String.valueOf(entry.get("type")).trim();
         if (type.equalsIgnoreCase("max-health")) {

@@ -181,13 +181,10 @@ public final class LoadoutService {
     public static boolean placeDurable(PurchasedEquipment purchased, ItemStack stack) {
         if (purchased == null || stack == null) return false;
         ItemStack copy = stack.clone();
-        if (isArmorMaterial(copy.getType())) {
-            for (int i = 0; i < purchased.arrangementArmor().length; i++) {
-                if (purchased.arrangementArmor()[i] == null) {
-                    purchased.arrangementArmor()[i] = copy;
-                    return true;
-                }
-            }
+        int slot = armorSlotFor(copy.getType());
+        if (slot >= 0 && purchased.arrangementArmor()[slot] == null) {
+            purchased.arrangementArmor()[slot] = copy;
+            return true;
         }
         for (int i = 0; i < purchased.arrangementStorage().length; i++) {
             if (purchased.arrangementStorage()[i] == null) {
@@ -203,11 +200,22 @@ public final class LoadoutService {
     }
 
     public static boolean isArmorMaterial(Material material) {
-        if (material == null) return false;
+        return armorSlotFor(material) >= 0;
+    }
+
+    /**
+     * Armor index using Bukkit's armor-contents order (0=feet, 1=legs, 2=chest, 3=head),
+     * or -1 when the material is not equippable armor. Elytra count as chestplate.
+     */
+    public static int armorSlotFor(Material material) {
+        if (material == null) return -1;
         String name = material.name();
-        return name.endsWith("_HELMET") || name.endsWith("_CHESTPLATE")
-                || name.endsWith("_LEGGINGS") || name.endsWith("_BOOTS")
-                || material == Material.ELYTRA;
+        if (name.endsWith("_BOOTS")) return 0;
+        if (name.endsWith("_LEGGINGS")) return 1;
+        if (name.endsWith("_CHESTPLATE") || material == Material.ELYTRA) return 2;
+        if (name.endsWith("_HELMET") || material == Material.CARVED_PUMPKIN
+                || name.endsWith("_SKULL") || name.endsWith("_HEAD")) return 3;
+        return -1;
     }
 
     /**
@@ -218,8 +226,9 @@ public final class LoadoutService {
                                      ItemStack offhand) {
         RoundPlayerState state = player == null ? null : states.get(player);
         if (state == null) return false;
-        for (ItemStack stack : armor) {
-            if (stack != null && !isArmorMaterial(stack.getType())) return false;
+        for (int i = 0; i < armor.length; i++) {
+            ItemStack stack = armor[i];
+            if (stack != null && armorSlotFor(stack.getType()) != i) return false;
         }
         Map<ItemStack, Integer> proposed = grouped(storage, armor, offhand);
         Map<ItemStack, Integer> owned = grouped(state.purchased().arrangementStorage(),
@@ -273,11 +282,13 @@ public final class LoadoutService {
         boolean overflow = false;
 
         BaseKitAssignment base = state.baseKit();
+        ItemStack[] baseStorage = base.storage();
+        ItemStack[] baseArmor = base.armor();
         for (int i = 0; i < storage.length; i++) {
-            if (base.storage()[i] != null) storage[i] = base.storage()[i].clone();
+            if (baseStorage[i] != null) storage[i] = baseStorage[i].clone();
         }
         for (int i = 0; i < armor.length; i++) {
-            if (base.armor()[i] != null) armor[i] = base.armor()[i].clone();
+            if (baseArmor[i] != null) armor[i] = baseArmor[i].clone();
         }
         if (base.offhand() != null) offhandRef[0] = base.offhand().clone();
 
@@ -303,23 +314,24 @@ public final class LoadoutService {
     private static boolean placeComposed(ItemStack[] storage, ItemStack[] armor,
                                          ItemStack[] offhandRef, ItemStack stack,
                                          int preferredStorage, int preferredArmor) {
-        if (preferredStorage >= 0 && storage[preferredStorage] == null) {
-            storage[preferredStorage] = stack;
+        int slot = armorSlotFor(stack.getType());
+        // Explicitly arranged armor is worn at its own slot, overriding the base piece there
+        // (a purchased chestplate is an upgrade, not boots). Base state is untouched.
+        if (preferredArmor >= 0 && slot == preferredArmor) {
+            armor[slot] = stack;
             return false;
         }
-        if (preferredArmor >= 0 && armor[preferredArmor] == null) {
-            armor[preferredArmor] = stack;
+        if (preferredStorage >= 0 && storage[preferredStorage] == null) {
+            storage[preferredStorage] = stack;
             return false;
         }
         if (preferredArmor == -2 && offhandRef[0] == null) {
             offhandRef[0] = stack;
             return false;
         }
-        for (int i = 0; i < armor.length; i++) {
-            if (armor[i] == null && isArmorMaterial(stack.getType())) {
-                armor[i] = stack;
-                return false;
-            }
+        if (slot >= 0 && armor[slot] == null) {
+            armor[slot] = stack;
+            return false;
         }
         for (int i = 0; i < storage.length; i++) {
             if (storage[i] == null) {
@@ -389,6 +401,13 @@ public final class LoadoutService {
         RoundPlayerState state = states.get(player.getUniqueId());
         if (state == null) return false;
         Composed composed = compose(state);
+        // The composed state has no cursor slot: anything held on the cursor is not part of
+        // the authoritative loadout and must not survive (or duplicate through) an overwrite.
+        try {
+            player.setItemOnCursor(null);
+        } catch (RuntimeException ignored) {
+            // no cursor handling on this player double; inventory below is authoritative
+        }
         PlayerInventory inventory = player.getInventory();
         inventory.setStorageContents(cloneArray(composed.storage(), KitDefinition.STORAGE_SIZE));
         inventory.setArmorContents(cloneArray(composed.armor(), KitDefinition.ARMOR_SIZE));

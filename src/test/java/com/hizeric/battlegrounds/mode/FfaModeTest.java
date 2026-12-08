@@ -39,6 +39,20 @@ class FfaModeTest {
     }
 
     @Test
+    void participantDeathKeepsLevelAndDropsNoExperience() {
+        var event = new org.bukkit.event.entity.PlayerDeathEvent(victim, null,
+                new java.util.ArrayList<org.bukkit.inventory.ItemStack>(), 7,
+                net.kyori.adventure.text.Component.text("died"),
+                false);
+        new com.hizeric.battlegrounds.round.RoundListener(harness.service).onDeath(event);
+
+        // XP policy: round deaths neither drop orbs into the arena nor lose progress;
+        // the original XP state is restored from the session snapshot on exit.
+        assertTrue(event.getKeepLevel());
+        assertTrue(!event.shouldDropExperience());
+    }
+
+    @Test
     void validKillAwardsTenCreditsOnce() {
         harness.service.onDeath(victim, killer);
         assertEquals(10, harness.credits.balance(killer.getUniqueId()));

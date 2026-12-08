@@ -34,6 +34,11 @@ public final class RoundListener implements Listener {
             // would duplicate round equipment outside the loadout's ownership.
             event.setKeepInventory(true);
             event.getDrops().clear();
+            // XP policy: round deaths lose no progress and drop no orbs into the arena.
+            // The pre-round level/progress is restored from the session snapshot on exit,
+            // so any XP state change during the round is discarded with the round state.
+            event.setKeepLevel(true);
+            event.setShouldDropExperience(false);
         }
     }
 

@@ -115,6 +115,7 @@ public final class FfaMode implements GameMode {
         if (!loadouts.has(player.getUniqueId())) {
             loadouts.startPlayer(player.getUniqueId(), kits.freshBaseKit(), PurchasedEquipment.empty());
         }
+        clearEffects(player);
         loadouts.applyTo(player);
         market.applyUpgrades(player);
         healFull(player);
@@ -160,6 +161,7 @@ public final class FfaMode implements GameMode {
         } catch (RuntimeException ignored) {
             // applyTo below overwrites the inventory contents regardless
         }
+        clearEffects(player);
         loadouts.applyTo(player);
         market.applyUpgrades(player);
         healFull(player);
@@ -223,6 +225,22 @@ public final class FfaMode implements GameMode {
 
     private static void message(Player player, String miniMessage) {
         player.sendMessage(MINI.deserialize(miniMessage));
+    }
+
+    /**
+     * Round entry/respawn starts effect-free: pre-round effects are preserved in the session
+     * snapshot and restored on exit; effects granted during the round never leak out.
+     */
+    private static void clearEffects(Player player) {
+        try {
+            for (org.bukkit.potion.PotionEffect effect
+                    : new java.util.ArrayList<>(player.getActivePotionEffects())) {
+                player.removePotionEffect(effect.getType());
+            }
+            player.setFireTicks(0);
+        } catch (RuntimeException ignored) {
+            // effect handling unavailable on this player double
+        }
     }
 
     private static void healFull(Player player) {

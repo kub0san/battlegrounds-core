@@ -35,16 +35,18 @@ public final class BaseKitAssignment {
         return kitId;
     }
 
+    /** Defensive copy: callers can never mutate the assigned durable template. */
     public ItemStack[] storage() {
-        return storage;
+        return LoadoutService.cloneArray(storage, KitDefinition.STORAGE_SIZE);
     }
 
+    /** Defensive copy (see {@link #storage()}). */
     public ItemStack[] armor() {
-        return armor;
+        return LoadoutService.cloneArray(armor, KitDefinition.ARMOR_SIZE);
     }
 
     public ItemStack offhand() {
-        return offhand;
+        return offhand == null ? null : offhand.clone();
     }
 
     /** Live mutable counts (amount-1 signature keys); mutated only by reconciliation. */

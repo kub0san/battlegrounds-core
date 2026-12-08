@@ -180,6 +180,95 @@ class PlayerSessionServiceTest {
     }
 
     @Test
+    void cursorItemRoundTripsThroughCaptureAndRestore() {
+        PlayerMock player = server.addPlayer();
+        player.setItemOnCursor(new ItemStack(Material.EMERALD, 5));
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+
+        player.setItemOnCursor(new ItemStack(Material.DIRT, 2)); // round item on cursor
+        assertTrue(sessions.restore(player));
+        assertEquals(Material.EMERALD, player.getItemOnCursor().getType());
+        assertEquals(5, player.getItemOnCursor().getAmount());
+    }
+
+    @Test
+    void potionEffectsAreCapturedAndRoundEffectsDoNotLeak() {
+        PlayerMock player = server.addPlayer();
+        player.addPotionEffect(new org.bukkit.potion.PotionEffect(
+                org.bukkit.potion.PotionEffectType.SPEED, 1200, 1, true, true, true));
+        player.setFireTicks(0);
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+
+        player.removePotionEffect(org.bukkit.potion.PotionEffectType.SPEED);
+        player.addPotionEffect(new org.bukkit.potion.PotionEffect(
+                org.bukkit.potion.PotionEffectType.STRENGTH, 600, 0, false, true, true));
+        player.setFireTicks(80);
+
+        assertTrue(sessions.restore(player));
+        assertTrue(player.hasPotionEffect(org.bukkit.potion.PotionEffectType.SPEED));
+        assertEquals(1200, player.getPotionEffect(org.bukkit.potion.PotionEffectType.SPEED).getDuration());
+        assertFalse(player.hasPotionEffect(org.bukkit.potion.PotionEffectType.STRENGTH));
+        assertEquals(0, player.getFireTicks());
+    }
+
+    @Test
+    void tamperedScalarFieldIsBlockedAndRetained() throws Exception {
+        PlayerMock player = server.addPlayer();
+        player.setFoodLevel(20);
+        sessions.capture(player);
+
+        Path file = tempDir.resolve(player.getUniqueId() + ".yml");
+        String content = Files.readString(file);
+        Files.writeString(file, content.replaceFirst("food: 20", "food: 5"));
+
+        PlayerSessionService reloaded = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+        assertEquals(CaptureResult.BLOCKED_UNREADABLE, reloaded.capture(player));
+        assertTrue(Files.exists(file));
+    }
+
+    @Test
+    void snapshotForAnotherUuidIsBlockedAndRetained() throws Exception {
+        PlayerMock player = server.addPlayer();
+        sessions.capture(player);
+
+        Path file = tempDir.resolve(player.getUniqueId() + ".yml");
+        String content = Files.readString(file);
+        Files.writeString(file, content.replaceFirst(
+                "player: \\S+", "player: " + java.util.UUID.randomUUID()));
+
+        PlayerSessionService reloaded = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+        assertEquals(CaptureResult.BLOCKED_UNREADABLE, reloaded.capture(player));
+        assertTrue(Files.exists(file));
+    }
+
+    @Test
+    void saveHandoffRunsBeforeSnapshotConsumption() throws Exception {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+        sessions.capture(player);
+        Path file = tempDir.resolve(player.getUniqueId() + ".yml");
+        boolean[] existedDuringSave = {false};
+        sessions.setSaveOperationForTests(p -> existedDuringSave[0] = Files.exists(file));
+
+        assertTrue(sessions.restore(player));
+        assertTrue(existedDuringSave[0]); // handoff happened while recovery copy still existed
+        assertFalse(Files.exists(file)); // ...and only then was it consumed
+    }
+
+    @Test
+    void saveHandoffFailureRetainsSnapshot() {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+        sessions.capture(player);
+        sessions.setSaveOperationForTests(p -> {
+            throw new IllegalStateException("disk full");
+        });
+
+        assertFalse(sessions.restore(player));
+        assertTrue(sessions.hasSnapshot(player.getUniqueId()));
+    }
+
+    @Test
     void restoreAllOnlineRestoresEveryCapturedPlayer() {
         PlayerMock first = server.addPlayer();
         PlayerMock second = server.addPlayer();

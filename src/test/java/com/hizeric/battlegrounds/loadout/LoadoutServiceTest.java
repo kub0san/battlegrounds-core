@@ -149,6 +149,73 @@ class LoadoutServiceTest {
     }
 
     @Test
+    void placeDurableRoutesArmorToItsOwnSlot() {
+        PurchasedEquipment purchased = PurchasedEquipment.empty();
+        assertTrue(LoadoutService.placeDurable(purchased, stack(Material.DIAMOND_CHESTPLATE, 1)));
+        assertTrue(LoadoutService.placeDurable(purchased, stack(Material.IRON_HELMET, 1)));
+        assertTrue(LoadoutService.placeDurable(purchased, stack(Material.IRON_LEGGINGS, 1)));
+        assertTrue(LoadoutService.placeDurable(purchased, stack(Material.IRON_BOOTS, 1)));
+        assertTrue(LoadoutService.placeDurable(purchased, stack(Material.ELYTRA, 1)));
+
+        ItemStack[] armor = purchased.arrangementArmor();
+        assertEquals(Material.IRON_BOOTS, armor[0].getType());
+        assertEquals(Material.IRON_LEGGINGS, armor[1].getType());
+        assertEquals(Material.DIAMOND_CHESTPLATE, armor[2].getType());
+        assertEquals(Material.IRON_HELMET, armor[3].getType());
+        // Second chestplate piece cannot wear twice: it lands in storage instead.
+        assertTrue(LoadoutService.placeDurable(purchased, stack(Material.NETHERITE_CHESTPLATE, 1)));
+        assertEquals(Material.ELYTRA, purchased.arrangementStorage()[0].getType());
+        assertEquals(Material.NETHERITE_CHESTPLATE, purchased.arrangementStorage()[1].getType());
+    }
+
+    @Test
+    void purchasedChestplateOverridesBaseChestplateNotBoots() {
+        ItemStack[] baseArmor = new ItemStack[4];
+        baseArmor[2] = stack(Material.IRON_CHESTPLATE, 1);
+        baseArmor[3] = stack(Material.IRON_HELMET, 1);
+        var base = new BaseKitAssignment("ffa", new ItemStack[36], baseArmor, null, Map.of());
+        ItemStack[] purchasedArmor = new ItemStack[4];
+        purchasedArmor[2] = stack(Material.DIAMOND_CHESTPLATE, 1);
+        var state = new RoundPlayerState(base,
+                new PurchasedEquipment(new ItemStack[36], purchasedArmor, null, Map.of()),
+                new java.util.HashMap<>());
+
+        LoadoutService.Composed composed = loadouts.compose(state);
+
+        assertEquals(Material.DIAMOND_CHESTPLATE, composed.armor()[2].getType());
+        assertEquals(Material.IRON_HELMET, composed.armor()[3].getType());
+        assertEquals(null, composed.armor()[0]);
+        assertEquals(null, composed.armor()[1]);
+    }
+
+    @Test
+    void arrangementRejectsArmorInWrongSlot() {
+        ItemStack[] purchasedArmor = new ItemStack[4];
+        purchasedArmor[2] = stack(Material.DIAMOND_CHESTPLATE, 1);
+        loadouts.startPlayer(player, baseWithSwordAndArrows(),
+                new PurchasedEquipment(new ItemStack[36], purchasedArmor, null, Map.of()));
+
+        ItemStack[] wrongSlot = new ItemStack[4];
+        wrongSlot[0] = stack(Material.DIAMOND_CHESTPLATE, 1);
+        assertFalse(loadouts.commitArrangement(player, new ItemStack[36], wrongSlot, null));
+        assertTrue(loadouts.commitArrangement(player, new ItemStack[36], purchasedArmor, null));
+    }
+
+    @Test
+    void baseKitAccessorsReturnDefensiveCopies() {
+        var base = new BaseKitAssignment("ffa", baseWithSwordAndArrows().storage(),
+                new ItemStack[4], stack(Material.SHIELD, 1), Map.of());
+
+        base.storage()[0].setAmount(9);
+        base.storage()[0] = null;
+        base.offhand().setAmount(9);
+
+        assertEquals(1, base.storage()[0].getAmount());
+        assertEquals(Material.SHIELD, base.offhand().getType());
+        assertEquals(1, base.offhand().getAmount());
+    }
+
+    @Test
     void clearRoundDropsEverything() {
         loadouts.startPlayer(player, baseWithSwordAndArrows(), PurchasedEquipment.empty());
         loadouts.clearRound();
