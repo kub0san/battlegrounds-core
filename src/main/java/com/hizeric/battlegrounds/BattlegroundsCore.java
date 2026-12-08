@@ -69,6 +69,7 @@ public final class BattlegroundsCore extends JavaPlugin {
 
         BgCommand command = new BgCommand(this, rounds, arenaStore, snapshots, settings,
                 protection, arenaStatus, gui);
+        getServer().getPluginManager().registerEvents(command, this);
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event ->
                 event.registrar().register("bg", "Battlegrounds command",
                         List.of("battleground"), command));

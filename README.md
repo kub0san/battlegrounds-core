@@ -49,18 +49,23 @@ The shaded plugin jar is written to `build/libs/`.
 | `/bg loadout` | `battlegrounds.use` | Arrange purchased round equipment |
 | `/bg round start\|end\|settime <s>` | `battlegrounds.admin` | Control the live round |
 | `/bg restore` | `battlegrounds.admin` | Retry a locked arena |
+| `/bg map set [name]` | `battlegrounds.admin` | Create a new map from your selection and capture it (wand given if no selection; uses WorldEdit's cuboid selection when WorldEdit is installed) |
 | `/bg map [id]` / `/bg map capture` | `battlegrounds.admin` | List/switch maps, save a snapshot |
-| `/bg pos1`, `/bg pos2`, `/bg setregion` | `battlegrounds.admin` | Define the arena footprint |
+| `/bg pos1`, `/bg pos2`, `/bg setregion` | `battlegrounds.admin` | Define the arena footprint (legacy path) |
 | `/bg setspawn`, `/bg sethub` | `battlegrounds.admin` | Deploy point and return point |
 | `/bg reload` | `battlegrounds.admin` | Reload config (idle arena only) |
 
 ## Arena setup
 
-1. `/bg pos1` and `/bg pos2` at two opposite corners of the arena.
-2. `/bg setregion` to save the selection to the active map.
-3. `/bg setspawn` (inside the region) for the deploy point and `/bg sethub` for the return point.
-4. `/bg map capture` to save the arena snapshot. An arena is only ready when the snapshot
-   validates against the current region, world identity and deploy spawn.
+1. `/bg map set [name]` (default name: `default`; fails if that map already exists).
+   With no selection it hands you a wand — left-click pos1, right-click pos2 — or uses
+   your WorldEdit cuboid selection when WorldEdit is installed. Step outside the
+   footprint and run it again to save the region and capture the snapshot.
+2. `/bg setspawn` (inside the region) for the deploy point and `/bg sethub` for the return point,
+   then `/bg reload`. An arena is only ready when the snapshot validates against the
+   current region, world identity and deploy spawn.
+
+Legacy equivalent: `/bg pos1` + `/bg pos2`, `/bg setregion`, then `/bg map capture`.
 
 Then `/bg join` to enter a round.
 

@@ -7,6 +7,7 @@ import com.hizeric.battlegrounds.arena.ArenaStatus;
 import com.hizeric.battlegrounds.arena.ArenaStore;
 import com.hizeric.battlegrounds.arena.BlockPosition;
 import com.hizeric.battlegrounds.arena.EntitySweeper;
+import com.hizeric.battlegrounds.arena.WorldEditSelection;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import com.hizeric.battlegrounds.config.PluginSettings;
@@ -16,13 +17,28 @@ import com.hizeric.battlegrounds.round.EndReason;
 import com.hizeric.battlegrounds.round.RoundService;
 import com.hizeric.battlegrounds.round.RoundState;
 import io.papermc.paper.command.brigadier.BasicCommand;
+import com.hizeric.battlegrounds.util.MapIds;
 import io.papermc.paper.command.brigadier.CommandSourceStack;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.event.Event;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.IOException;
@@ -38,7 +54,7 @@ import java.util.UUID;
  * The single {@code /bg} command (alias {@code /battleground}) on Paper's Brigadier lifecycle.
  * Permissions are checked at the action, not only at entry.
  */
-public final class BgCommand implements BasicCommand {
+public final class BgCommand implements BasicCommand, Listener {
 
     private final JavaPlugin plugin;
     private final RoundService rounds;
@@ -50,8 +66,12 @@ public final class BgCommand implements BasicCommand {
     private final GuiService gui;
     private final Map<UUID, Corner> pos1 = new HashMap<>();
     private final Map<UUID, Corner> pos2 = new HashMap<>();
+    private final NamespacedKey wandKey;
 
     private record Corner(World world, BlockPosition position) {
+    }
+
+    private record CaptureResult(ArenaSnapshot snapshot, ArenaReadiness readiness) {
     }
 
     public BgCommand(JavaPlugin plugin, RoundService rounds, ArenaStore arenaStore,
@@ -65,6 +85,7 @@ public final class BgCommand implements BasicCommand {
         this.protection = protection;
         this.arenaStatus = arenaStatus;
         this.gui = gui;
+        this.wandKey = new NamespacedKey(plugin, "selection_wand");
     }
 
     @Override
@@ -114,6 +135,7 @@ public final class BgCommand implements BasicCommand {
         if (args.length == 2 && args[0].equalsIgnoreCase("map")) {
             List<String> ids = new ArrayList<>(arenaStore.mapIds());
             ids.add("capture");
+            ids.add("set");
             return ids;
         }
         return List.of();
@@ -131,6 +153,7 @@ public final class BgCommand implements BasicCommand {
         msg(sender, "<white>/bg round start|end|settime <seconds>");
         msg(sender, "<white>/bg restore <gray>- retry a locked arena");
         msg(sender, "<white>/bg map [id] <gray>- list or switch maps");
+        msg(sender, "<white>/bg map set [name] <gray>- create a map from your selection (wand given if none)");
         msg(sender, "<white>/bg map capture <gray>- save the active map snapshot");
         msg(sender, "<white>/bg pos1 | pos2 | setregion");
         msg(sender, "<white>/bg setspawn | sethub | reload");
@@ -199,6 +222,10 @@ public final class BgCommand implements BasicCommand {
                     + "<gray>, readiness: <white>" + arenaStatus.readiness() + "<gray>)");
             return;
         }
+        if (args[1].equalsIgnoreCase("set")) {
+            mapSet(sender, args);
+            return;
+        }
         if (args[1].equalsIgnoreCase("capture")) {
             capture(sender);
             return;
@@ -235,20 +262,11 @@ public final class BgCommand implements BasicCommand {
 
         String mapId = arenaStore.activeMapId();
         try {
-            // Capture loads every arena chunk; tag furniture afterwards so entities in chunks
-            // that were unloaded at command time are visible.
-            ArenaSnapshot captured = snapshotStore.capture(mapId, region);
-            EntitySweeper.tagFurniture(region);
-            EntitySweeper.sweep(region);
-            arenaStatus.invalidate();
-            ArenaReadiness readiness = arenaStatus.refresh();
-            if (readiness == ArenaReadiness.READY) {
-                // Publish the baseline first; activate protection only for a validated snapshot,
-                // and only outside a locked arena (a locked arena re-activates after its restore).
-                if (rounds.round().state() == RoundState.IDLE) protection.reload(captured);
+            CaptureResult captured = captureActiveSnapshot();
+            if (captured.readiness() == ArenaReadiness.READY) {
                 msg(sender, "<green>Captured map '<white>" + mapId + "<green>'.");
             } else {
-                msg(sender, "<yellow>Captured, but the snapshot does not validate (" + readiness
+                msg(sender, "<yellow>Captured, but the snapshot does not validate (" + captured.readiness()
                         + "); protection was left unchanged.");
             }
             if (rounds.round().state() == RoundState.LOCKED) {
@@ -259,16 +277,179 @@ public final class BgCommand implements BasicCommand {
         }
     }
 
+    /** Captures the active map's snapshot; protection is repointed only for a validated, idle arena. */
+    private CaptureResult captureActiveSnapshot() throws IOException {
+        ArenaRegion region = arenaStore.region();
+        // Capture loads every arena chunk; tag furniture afterwards so entities in chunks
+        // that were unloaded at command time are visible.
+        ArenaSnapshot captured = snapshotStore.capture(arenaStore.activeMapId(), region);
+        EntitySweeper.tagFurniture(region);
+        EntitySweeper.sweep(region);
+        arenaStatus.invalidate();
+        ArenaReadiness readiness = arenaStatus.refresh();
+        if (readiness == ArenaReadiness.READY && rounds.round().state() == RoundState.IDLE) {
+            protection.reload(captured);
+        }
+        return new CaptureResult(captured, readiness);
+    }
+
+    /** Creates a new map from the resolved selection, then captures it. Existing maps are never overwritten. */
+    private void mapSet(CommandSender sender, String[] args) {
+        if (!requireAdmin(sender)) return;
+        Player player = playerSender(sender);
+        if (player == null) return;
+        if (rounds.round().state() != RoundState.IDLE) {
+            msg(sender, "<red>Maps can only be created while idle.");
+            return;
+        }
+        if (args.length > 3) {
+            msg(sender, "<yellow>Usage: /bg map set [name]");
+            return;
+        }
+        String name = args.length == 3 ? MapIds.normalize(args[2]) : MapIds.DEFAULT_MAP_ID;
+        if (!MapIds.isValid(name)) {
+            msg(sender, "<red>Invalid map name '<white>" + args[2] + "<red>' (lowercase letters, digits, . _ -).");
+            return;
+        }
+        if (arenaStore.mapIds().contains(name)) {
+            msg(sender, "<red>Map '<white>" + name + "<red>' already exists.");
+            return;
+        }
+        String rerun = "/bg map set " + name;
+
+        Corner a = null;
+        Corner b = null;
+        if (WorldEditSelection.enabled()) {
+            WorldEditSelection.Result result = WorldEditSelection.read(player, plugin.getLogger());
+            if (result.status() == WorldEditSelection.Status.OK) {
+                a = new Corner(result.world(), result.pos1());
+                b = new Corner(result.world(), result.pos2());
+                pos1.put(player.getUniqueId(), a);
+                pos2.put(player.getUniqueId(), b);
+            } else if (result.status() == WorldEditSelection.Status.NONE) {
+                msg(sender, "<yellow>WorldEdit detected: select a cuboid region first (<white>//wand<yellow>, "
+                        + "left-click pos1, right-click pos2), then run <white>" + rerun);
+                return;
+            } else {
+                msg(sender, "<yellow>WorldEdit selection unreadable; using the battlegrounds selection instead.");
+            }
+        }
+        if (a == null) {
+            a = pos1.get(player.getUniqueId());
+            b = pos2.get(player.getUniqueId());
+        }
+        if (a == null || b == null || !a.world().equals(b.world())) {
+            if (!WorldEditSelection.enabled()) {
+                boolean hadWand = hasWand(player);
+                if (!hadWand) giveWand(player);
+                msg(sender, "<green>" + (hadWand ? "Use your selection wand" : "Selection wand given")
+                        + "<green>: left-click sets pos1, right-click sets pos2.");
+            } else {
+                msg(sender, "<yellow>Set pos1 and pos2 first (<white>/bg pos1<yellow>, <white>/bg pos2<yellow>).");
+            }
+            msg(sender, "<gray>Then run <white>" + rerun);
+            return;
+        }
+        ArenaRegion candidate = new ArenaRegion(a.world().getUID(), a.world().getName(),
+                a.position(), b.position());
+        if (anyPlayerInside(candidate)) {
+            msg(sender, "<red>Someone is inside the selection; step outside the footprint and re-run <white>"
+                    + rerun + "<red>.");
+            return;
+        }
+        if (!arenaStore.setRegion(name, a.world(), a.position(), b.position())) {
+            msg(sender, "<red>Could not save arena.yml; map '<white>" + name + "<red>' was not created.");
+            return;
+        }
+        pos1.remove(player.getUniqueId());
+        pos2.remove(player.getUniqueId());
+        if (!arenaStore.switchTo(name)) {
+            msg(sender, "<yellow>Map '<white>" + name + "<yellow>' created but could not be made active; run <white>/bg map "
+                    + name + "<yellow>.");
+            return;
+        }
+        rounds.reload();
+        try {
+            captureActiveSnapshot();
+        } catch (IOException e) {
+            msg(sender, "<yellow>Map '<white>" + name + "<yellow>' created and active, but capture failed: "
+                    + e.getMessage() + " - retry with <white>/bg map capture<yellow>.");
+            return;
+        }
+        msg(sender, "<green>Created and captured map '<white>" + name + "<green>'.");
+        msg(sender, "<gray>Next: stand at the deploy point and run <white>/bg setspawn<gray>, then <white>/bg reload<gray>.");
+    }
+
     private void corner(CommandSender sender, boolean first) {
         if (!requireAdmin(sender)) return;
         Player player = playerSender(sender);
         if (player == null) return;
         Location at = player.getLocation();
-        Corner corner = new Corner(player.getWorld(),
+        setCorner(player, first, player.getWorld(),
                 new BlockPosition(at.getBlockX(), at.getBlockY(), at.getBlockZ()));
-        (first ? pos1 : pos2).put(player.getUniqueId(), corner);
-        msg(sender, "<green>Set " + (first ? "pos1" : "pos2") + " to <white>"
-                + corner.position().x() + ", " + corner.position().y() + ", " + corner.position().z());
+    }
+
+    private void setCorner(Player player, boolean first, World world, BlockPosition position) {
+        (first ? pos1 : pos2).put(player.getUniqueId(), new Corner(world, position));
+        msg(player, "<green>Set " + (first ? "pos1" : "pos2") + " to <white>"
+                + position.x() + ", " + position.y() + ", " + position.z());
+        if (pos1.containsKey(player.getUniqueId()) && pos2.containsKey(player.getUniqueId())) {
+            msg(player, "<gray>Both corners set - run <white>/bg map set [name]<gray> to create the map.");
+        }
+    }
+
+    // ------------------------------------------------------------------ selection wand
+
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onWandInteract(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND || !isWand(event.getItem())) return;
+        if (event.getClickedBlock() == null) return;
+        event.setCancelled(true);
+        event.setUseItemInHand(Event.Result.DENY);
+        event.setUseInteractedBlock(Event.Result.DENY);
+        Player player = event.getPlayer();
+        if (!player.hasPermission("battlegrounds.admin")) {
+            msg(player, "<red>You lack permission.");
+            return;
+        }
+        var block = event.getClickedBlock();
+        BlockPosition position = new BlockPosition(block.getX(), block.getY(), block.getZ());
+        if (event.getAction() == Action.LEFT_CLICK_BLOCK) {
+            setCorner(player, true, block.getWorld(), position);
+        } else if (event.getAction() == Action.RIGHT_CLICK_BLOCK) {
+            setCorner(player, false, block.getWorld(), position);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onWandBreak(BlockBreakEvent event) {
+        if (isWand(event.getPlayer().getInventory().getItemInMainHand())) event.setCancelled(true);
+    }
+
+    private boolean isWand(ItemStack item) {
+        return item != null && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(wandKey, PersistentDataType.BYTE);
+    }
+
+    private boolean hasWand(Player player) {
+        for (ItemStack item : player.getInventory().getContents()) {
+            if (isWand(item)) return true;
+        }
+        return isWand(player.getInventory().getItemInOffHand());
+    }
+
+    private void giveWand(Player player) {
+        ItemStack wand = new ItemStack(Material.WOODEN_AXE);
+        var meta = wand.getItemMeta();
+        meta.displayName(Component.text("Battlegrounds selection wand", NamedTextColor.GOLD));
+        meta.lore(List.of(
+                Component.text("Left-click: set pos1", NamedTextColor.GRAY),
+                Component.text("Right-click: set pos2", NamedTextColor.GRAY)));
+        meta.getPersistentDataContainer().set(wandKey, PersistentDataType.BYTE, (byte) 1);
+        wand.setItemMeta(meta);
+        for (ItemStack leftover : player.getInventory().addItem(wand).values()) {
+            player.getWorld().dropItemNaturally(player.getLocation(), leftover);
+        }
     }
 
     private void setRegion(CommandSender sender) {

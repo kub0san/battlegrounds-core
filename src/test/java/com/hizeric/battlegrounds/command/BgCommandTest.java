@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -30,6 +31,7 @@ class BgCommandTest {
                 harness.snapshots, harness.settings, harness.protection, harness.status,
                 new com.hizeric.battlegrounds.gui.GuiService(harness.plugin, harness.service,
                         harness.credits, harness.loadouts, harness.market));
+        harness.server.getPluginManager().registerEvents(command, harness.plugin);
     }
 
     @AfterEach
@@ -132,6 +134,147 @@ class BgCommandTest {
 
         command.execute(harness.player, new String[]{"loadout"});
         assertTrue(harness.player.nextMessage().contains("only use the loadout"));
+    }
+
+    // ------------------------------------------------------------------ map set / wand
+
+    private org.bukkit.inventory.ItemStack wandInInventory() {
+        for (org.bukkit.inventory.ItemStack item : harness.player.getInventory().getContents()) {
+            if (item != null && item.getType() == org.bukkit.Material.WOODEN_AXE) return item;
+        }
+        return null;
+    }
+
+    private int wandCount() {
+        int count = 0;
+        for (org.bukkit.inventory.ItemStack item : harness.player.getInventory().getContents()) {
+            if (item != null && item.getType() == org.bukkit.Material.WOODEN_AXE) count++;
+        }
+        return count;
+    }
+
+    private void wandClick(org.bukkit.event.block.Action action, int x, int y, int z,
+                           org.bukkit.inventory.ItemStack wand) {
+        var event = new org.bukkit.event.player.PlayerInteractEvent(harness.player, action, wand,
+                harness.world.getBlockAt(x, y, z), org.bukkit.block.BlockFace.UP,
+                org.bukkit.inventory.EquipmentSlot.HAND);
+        harness.server.getPluginManager().callEvent(event);
+        org.junit.jupiter.api.Assertions.assertTrue(event.isCancelled(),
+                "wand click should be cancelled so the axe does not strip/place");
+    }
+
+    @Test
+    void mapSetWithoutSelectionGivesOneTaggedWandAndCreatesNothing() {
+        harness.player.setOp(true);
+
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+
+        var wand = wandInInventory();
+        assertEquals(org.bukkit.Material.WOODEN_AXE, wand.getType());
+        assertTrue(wand.getItemMeta().getPersistentDataContainer().has(
+                new org.bukkit.NamespacedKey(harness.plugin, "selection_wand"),
+                org.bukkit.persistence.PersistentDataType.BYTE));
+        assertFalse(harness.store.mapIds().contains("other"));
+
+        // Still no complete selection: re-running must not hand out a second wand.
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        assertEquals(1, wandCount());
+    }
+
+    @Test
+    void wandClicksThenMapSetCreatesAndCapturesNewMap() {
+        harness.player.setOp(true);
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        var wand = wandInInventory();
+        harness.player.getInventory().setItemInMainHand(wand);
+
+        wandClick(org.bukkit.event.block.Action.LEFT_CLICK_BLOCK, 20, 60, 20, wand);
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        assertEquals(1, wandCount());
+        assertFalse(harness.store.mapIds().contains("other"));
+        wandClick(org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK, 23, 62, 23, wand);
+
+        harness.player.teleport(new Location(harness.hubWorld, 0, 64, 0));
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+
+        assertEquals("other", harness.store.activeMapId());
+        assertEquals(4, harness.store.region().sizeX());
+        assertEquals(4, harness.store.region().sizeZ());
+        assertTrue(harness.snapshots.exists("other"));
+    }
+
+    @Test
+    void wandInHandCancelsBlockBreak() {
+        harness.player.setOp(true);
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        harness.player.getInventory().setItemInMainHand(wandInInventory());
+
+        var withWand = new org.bukkit.event.block.BlockBreakEvent(
+                harness.world.getBlockAt(30, 64, 30), harness.player);
+        harness.server.getPluginManager().callEvent(withWand);
+        assertTrue(withWand.isCancelled());
+
+        harness.player.getInventory().setItemInMainHand(null);
+        var withoutWand = new org.bukkit.event.block.BlockBreakEvent(
+                harness.world.getBlockAt(31, 64, 30), harness.player);
+        harness.server.getPluginManager().callEvent(withoutWand);
+        assertFalse(withoutWand.isCancelled());
+    }
+
+    @Test
+    void mapSetWithExistingDefaultFails() {
+        harness.player.setOp(true);
+
+        command.execute(harness.player, new String[]{"map", "set"});
+
+        assertTrue(harness.player.nextMessage().contains("already exists"));
+        assertEquals(List.of("default"), harness.store.mapIds());
+        assertEquals("default", harness.store.activeMapId());
+    }
+
+    @Test
+    void mapSetRejectsInvalidName() {
+        harness.player.setOp(true);
+
+        command.execute(harness.player, new String[]{"map", "set", "Bad!Name"});
+
+        assertEquals(List.of("default"), harness.store.mapIds());
+    }
+
+    @Test
+    void mapSetRefusedWhileRunning() {
+        harness.player.setOp(true);
+        harness.player.teleport(new Location(harness.world, 20, 60, 20));
+        command.execute(harness.player, new String[]{"pos1"});
+        harness.player.teleport(new Location(harness.world, 23, 62, 23));
+        command.execute(harness.player, new String[]{"pos2"});
+        harness.player.teleport(new Location(harness.hubWorld, 0, 64, 0));
+        harness.service.startRound();
+
+        command.execute(harness.player, new String[]{"map", "set", "fresh"});
+
+        assertFalse(harness.store.mapIds().contains("fresh"));
+        assertEquals("default", harness.store.activeMapId());
+    }
+
+    @Test
+    void mapSetInsideFootprintRefusedThenSucceedsFromOutside() {
+        harness.player.setOp(true);
+        // Legacy pos1/pos2 commands feed the same selection mapSet consumes.
+        harness.player.teleport(new Location(harness.world, 20, 60, 20));
+        command.execute(harness.player, new String[]{"pos1"});
+        harness.player.teleport(new Location(harness.world, 23, 62, 23));
+        command.execute(harness.player, new String[]{"pos2"});
+
+        // Still standing inside the selection: refused, selection kept.
+        command.execute(harness.player, new String[]{"map", "set", "fresh"});
+        assertFalse(harness.store.mapIds().contains("fresh"));
+
+        harness.player.teleport(new Location(harness.hubWorld, 0, 64, 0));
+        command.execute(harness.player, new String[]{"map", "set", "fresh"});
+
+        assertEquals("fresh", harness.store.activeMapId());
+        assertTrue(harness.snapshots.exists("fresh"));
     }
 
     @Test
