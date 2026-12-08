@@ -94,8 +94,8 @@ disabled rather than partially applied.
 ## Known limitations
 
 - Arena regeneration restores **block states only**. Container contents and other block-entity
-  data (chest inventories, sign text, spawner data) are not captured or restored, so containers
-  cannot be opened inside the arena during a round.
+  data (chest inventories, sign text, spawner data) are not captured or restored, so participants
+  cannot use external storage (containers, Ender Chests, shulker boxes) during a round.
 - A snapshot kept because a player was dead is completed on their next respawn; until then that
   player stays recovery-blocked.
 - Reload is only allowed while the arena is idle.

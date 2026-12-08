@@ -27,6 +27,9 @@ import java.util.function.Supplier;
  */
 public final class MarketService {
 
+    /** Hard cap on a player's total purchased max-health bonus (the vanilla attribute ceiling). */
+    public static final double MAX_CUMULATIVE_HEALTH_BONUS = 1024.0;
+
     public enum PurchaseResult {
         SUCCESS,
         ROUND_NOT_RUNNING,
@@ -112,6 +115,11 @@ public final class MarketService {
             if (maxHealthOf(player) == null) return PurchaseResult.NO_SPACE;
             int level = proposed.upgrades().getOrDefault(offer.id(), 0) + 1;
             proposed.upgrades().put(offer.id(), level);
+            // Explicit cumulative cap: per-offer limits are not enough when max-purchases is 0
+            // (unlimited) — the total bonus is bounded here, not by attribute clamping.
+            if (cumulativeHealthBonus(proposed, catalog) > MAX_CUMULATIVE_HEALTH_BONUS) {
+                return PurchaseResult.LIMIT_REACHED;
+            }
         }
 
         // Commit balance + state together, then reflect into the live player.
@@ -129,6 +137,17 @@ public final class MarketService {
             applyUpgrades(player, catalog);
         }
         return PurchaseResult.SUCCESS;
+    }
+
+    /** Total max-health bonus of a proposed state across every max-health offer. */
+    private static double cumulativeHealthBonus(RoundPlayerState state, MarketCatalog catalog) {
+        double total = 0.0;
+        for (MarketOffer offer : catalog.offers()) {
+            if (offer.kind() == MarketOffer.Kind.MAX_HEALTH) {
+                total += offer.upgradeAmount() * state.upgrades().getOrDefault(offer.id(), 0);
+            }
+        }
+        return total;
     }
 
     /** (Re)applies purchased max-health upgrades: remove own keys, re-add current levels. */

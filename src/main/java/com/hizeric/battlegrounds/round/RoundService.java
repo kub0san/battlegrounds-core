@@ -274,9 +274,37 @@ public final class RoundService {
 
     public boolean startRound() {
         if (arenaStatus.readiness() != ArenaReadiness.READY) return false;
+        // Players already standing inside never cross the boundary, so the movement guard
+        // cannot see them. Clear non-participant occupants before the round goes live;
+        // refusing to start beats locking (an existing occupant may be teleport-proof).
+        if (!evacuateNonParticipants(null)) return false;
         if (!round.start(settings.get().roundDurationSeconds())) return false;
         warned = false;
         modeCallback("onRoundStart", () -> mode.onRoundStart(round));
+        return true;
+    }
+
+    /**
+     * Moves every non-participant, non-admin occupant out of the arena footprint. The
+     * {@code except} player (a joiner being deployed) is left in place. False when an
+     * occupant cannot be moved.
+     */
+    private boolean evacuateNonParticipants(UUID except) {
+        ArenaRegion region = arenaStore.region();
+        if (region == null) return true;
+        for (Player online : Bukkit.getOnlinePlayers()) {
+            if (online.getUniqueId().equals(except)) continue;
+            if (round.isParticipant(online.getUniqueId())) continue;
+            if (online.hasPermission("battlegrounds.admin")) continue;
+            if (online.isDead()) continue;
+            if (!region.containsHorizontal(online.getLocation())) continue;
+            Location destination = ArenaEvacuation.safeDestination(region, hub(), online.getWorld());
+            if (destination == null || !online.teleport(destination)) {
+                plugin.getLogger().warning("Could not evacuate " + online.getUniqueId()
+                        + " from the arena before round start");
+                return false;
+            }
+        }
         return true;
     }
 
@@ -332,6 +360,12 @@ public final class RoundService {
             return false;
         }
         boolean started = round.state() == RoundState.IDLE;
+        if (started && !evacuateNonParticipants(uuid)) {
+            Location hub = hub();
+            if (hub != null) player.teleport(hub);
+            message(player, "<red>The arena could not be cleared; deployment was cancelled.");
+            return false;
+        }
         if (!round.join(uuid, settings.get().roundDurationSeconds())) {
             Location hub = hub();
             if (hub != null) player.teleport(hub);

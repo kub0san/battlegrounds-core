@@ -205,7 +205,7 @@ class RoundServiceTest {
     }
 
     @Test
-    void evacuationFailureLocksWithoutStartingARestore() {
+    void evacuationFailureRefusesToStartTheRound() {
         harness.player.teleport(new Location(harness.world, 5, 65, 5));
         harness.server.getPluginManager().registerEvents(new Listener() {
             @EventHandler
@@ -213,12 +213,43 @@ class RoundServiceTest {
                 event.setCancelled(true);
             }
         }, harness.plugin);
-        harness.service.startRound();
 
-        harness.service.endRound(EndReason.ADMIN);
+        assertFalse(harness.service.startRound());
 
-        assertEquals(RoundState.LOCKED, harness.service.round().state());
+        assertEquals(RoundState.IDLE, harness.service.round().state());
         assertEquals(0, harness.restore.beginCount());
+    }
+
+    @Test
+    void startRoundEvacuatesNonParticipantsAlreadyInside() {
+        PlayerMock bystander = harness.server.addPlayer();
+        bystander.teleport(new Location(harness.world, 3, 65, 3));
+
+        assertTrue(harness.service.startRound());
+
+        assertEquals("hub", bystander.getWorld().getName());
+    }
+
+    @Test
+    void joinStartedRoundEvacuatesNonParticipantsAlreadyInside() {
+        PlayerMock bystander = harness.server.addPlayer();
+        bystander.teleport(new Location(harness.world, 3, 65, 3));
+
+        assertTrue(harness.service.join(harness.player));
+
+        assertEquals("hub", bystander.getWorld().getName());
+        assertTrue(harness.service.round().isParticipant(harness.player.getUniqueId()));
+    }
+
+    @Test
+    void adminInsideTheArenaIsNotEvacuatedOnStart() {
+        PlayerMock admin = harness.server.addPlayer();
+        admin.setOp(true);
+        admin.teleport(new Location(harness.world, 3, 65, 3));
+
+        assertTrue(harness.service.startRound());
+
+        assertEquals("arena", admin.getWorld().getName());
     }
 
     @Test
@@ -446,6 +477,77 @@ class RoundServiceTest {
         harness.server.getPluginManager().callEvent(event);
 
         assertTrue(event.isCancelled());
+    }
+
+    private org.bukkit.event.inventory.InventoryOpenEvent openEvent(
+            org.bukkit.inventory.Inventory inventory) {
+        var view = new org.mockbukkit.mockbukkit.inventory.SimpleInventoryViewMock(
+                harness.player, inventory, harness.player.getInventory(), inventory.getType());
+        return new org.bukkit.event.inventory.InventoryOpenEvent(view);
+    }
+
+    private org.bukkit.inventory.Inventory locatedInventory(
+            org.bukkit.event.inventory.InventoryType type, Location location) {
+        org.bukkit.inventory.InventoryHolder holder = () -> null;
+        return new org.mockbukkit.mockbukkit.inventory.InventoryMock(holder, 27, type) {
+            @Override
+            public org.bukkit.Location getLocation() {
+                return location;
+            }
+        };
+    }
+
+    @Test
+    void participantCannotOpenEnderChest() {
+        harness.service.join(harness.player);
+        // A real Ender Chest inventory reports the player as its holder; type-based denial
+        // must still catch it.
+        org.bukkit.inventory.Inventory enderChest =
+                new org.mockbukkit.mockbukkit.inventory.InventoryMock(harness.player, 27,
+                        org.bukkit.event.inventory.InventoryType.ENDER_CHEST);
+        org.bukkit.event.inventory.InventoryOpenEvent event = openEvent(enderChest);
+
+        harness.server.getPluginManager().callEvent(event);
+
+        assertTrue(event.isCancelled());
+    }
+
+    @Test
+    void participantCannotOpenAContainerOutsideTheRegion() {
+        harness.service.join(harness.player);
+        org.bukkit.event.inventory.InventoryOpenEvent event = openEvent(locatedInventory(
+                org.bukkit.event.inventory.InventoryType.CHEST,
+                new Location(harness.world, 100, 62, 100)));
+
+        harness.server.getPluginManager().callEvent(event);
+
+        assertTrue(event.isCancelled());
+    }
+
+    @Test
+    void participantCanOpenOwnInventoryAndCraftingGrid() {
+        harness.service.join(harness.player);
+
+        org.bukkit.event.inventory.InventoryOpenEvent own = openEvent(harness.player.getInventory());
+        harness.server.getPluginManager().callEvent(own);
+        assertFalse(own.isCancelled());
+
+        org.bukkit.event.inventory.InventoryOpenEvent crafting = openEvent(locatedInventory(
+                org.bukkit.event.inventory.InventoryType.CRAFTING, null));
+        harness.server.getPluginManager().callEvent(crafting);
+        assertFalse(crafting.isCancelled());
+    }
+
+    @Test
+    void pluginMenuOpenIsExemptForParticipants() {
+        harness.service.join(harness.player);
+        harness.gui.register(harness.player);
+
+        org.bukkit.event.inventory.InventoryOpenEvent event = openEvent(locatedInventory(
+                org.bukkit.event.inventory.InventoryType.CHEST, null));
+        harness.server.getPluginManager().callEvent(event);
+
+        assertFalse(event.isCancelled());
     }
 
     @Test

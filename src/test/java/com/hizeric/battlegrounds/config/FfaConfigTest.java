@@ -57,6 +57,52 @@ class FfaConfigTest {
         assertEquals(9, settings.marketOffers().size());
     }
 
+    private MarketCatalog catalogWith(java.util.Map<String, Object> offer) {
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("ffa.market.offers", List.of(offer));
+        return MarketCatalog.from(config, Logger.getLogger("test"));
+    }
+
+    private static java.util.Map<String, Object> offerWith(Object price) {
+        var offer = new java.util.LinkedHashMap<String, Object>();
+        offer.put("id", "x");
+        offer.put("material", "STONE");
+        offer.put("price", price);
+        offer.put("amount", 1);
+        return offer;
+    }
+
+    @Test
+    void nanPriceSkipsTheOfferInsteadOfMakingItFree() {
+        MarketCatalog catalog = catalogWith(offerWith(Double.NaN));
+        assertTrue(!catalog.enabled());
+        assertTrue(catalog.find("x").isEmpty());
+    }
+
+    @Test
+    void decimalPriceSkipsTheOffer() {
+        assertTrue(catalogWith(offerWith(10.5)).find("x").isEmpty());
+    }
+
+    @Test
+    void integralDoublePriceIsAccepted() {
+        assertTrue(catalogWith(offerWith(10.0)).find("x").isPresent());
+    }
+
+    @Test
+    void overflowingPriceSkipsTheOffer() {
+        assertTrue(catalogWith(offerWith(3_000_000_000L)).find("x").isEmpty());
+    }
+
+    @Test
+    void nanPurchaseLimitSkipsTheOfferInsteadOfBecomingUnlimited() {
+        var offer = offerWith(10);
+        offer.put("max-purchases", Double.NaN);
+        assertTrue(catalogWith(offer).find("x").isEmpty());
+        offer.put("max-purchases", Double.POSITIVE_INFINITY);
+        assertTrue(catalogWith(offer).find("x").isEmpty());
+    }
+
     @Test
     void moreThan36OffersDisablesMarketFailClosed() {
         YamlConfiguration config = new YamlConfiguration();

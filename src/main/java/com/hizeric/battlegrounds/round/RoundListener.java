@@ -24,11 +24,14 @@ public final class RoundListener implements Listener {
 
     private final RoundService rounds;
     private final com.hizeric.battlegrounds.loadout.LoadoutService loadouts;
+    private final com.hizeric.battlegrounds.gui.GuiService gui;
 
     public RoundListener(RoundService rounds,
-                          com.hizeric.battlegrounds.loadout.LoadoutService loadouts) {
+                          com.hizeric.battlegrounds.loadout.LoadoutService loadouts,
+                          com.hizeric.battlegrounds.gui.GuiService gui) {
         this.rounds = rounds;
         this.loadouts = loadouts;
+        this.gui = gui;
     }
 
     @EventHandler
@@ -166,22 +169,24 @@ public final class RoundListener implements Listener {
     }
 
     /**
-     * Block-entity contents are outside the snapshot, so a participant opening a container
-     * inside the arena could stash round equipment where regeneration cannot see it.
+     * Container policy for participants: external storage is closed for the whole round.
+     * Block-entity contents are outside the snapshot, and location-based checks miss real
+     * escape routes — Ender Chests (holder is the player, type is ENDER_CHEST), shulker-box
+     * interfaces (including item-backed ones with no block location) and containers just
+     * outside the boundary reachable from inside. Denying by default covers all of them;
+     * the player's own inventory/crafting grid and this plugin's menus stay usable.
      */
     @EventHandler
     public void onInventoryOpen(InventoryOpenEvent event) {
         if (!(event.getPlayer() instanceof Player player)) return;
         if (!rounds.isParticipant(player)) return;
-        // The player's own inventory/crafting grid is not an external container.
-        if (event.getInventory().getHolder() instanceof Player) return;
-        Location at = event.getInventory().getLocation();
-        ArenaRegion region = rounds.activeRegion();
-        if (at != null && region != null && region.contains(at)) {
-            event.setCancelled(true);
-            player.sendMessage(MiniMessage.miniMessage().deserialize(
-                    "<red>Containers cannot be used in the arena."));
-        }
+        org.bukkit.event.inventory.InventoryType type = event.getInventory().getType();
+        if (type == org.bukkit.event.inventory.InventoryType.PLAYER
+                || type == org.bukkit.event.inventory.InventoryType.CRAFTING) return;
+        if (gui != null && gui.hasOpenMenu(player)) return;
+        event.setCancelled(true);
+        player.sendMessage(MiniMessage.miniMessage().deserialize(
+                "<red>You cannot use external storage during a round."));
     }
 }
 

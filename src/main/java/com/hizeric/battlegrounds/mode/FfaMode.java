@@ -9,6 +9,7 @@ import com.hizeric.battlegrounds.loadout.PurchasedEquipment;
 import com.hizeric.battlegrounds.market.MarketService;
 import com.hizeric.battlegrounds.player.PlayerSessionService;
 import com.hizeric.battlegrounds.player.PlayerSessionService.CaptureResult;
+import com.hizeric.battlegrounds.player.PlayerSessionService.RestoreOutcome;
 import com.hizeric.battlegrounds.round.Round;
 import com.hizeric.battlegrounds.round.RoundResult;
 import net.kyori.adventure.text.minimessage.MiniMessage;
@@ -132,8 +133,7 @@ public final class FfaMode implements GameMode {
     public void onQuit(Round round, Player player) {
         closeGui(player);
         loadouts.reconcileConsumables(player);
-        market.removeUpgrades(player);
-        sessions.restore(player);
+        restoreOrQuarantine(player);
         // Credits/loadout intentionally retained: a mid-round rejoin resumes them.
         // They are discarded only at round end.
     }
@@ -189,8 +189,10 @@ public final class FfaMode implements GameMode {
             Player player = Bukkit.getPlayer(uuid);
             if (player != null) {
                 closeGui(player);
-                market.removeUpgrades(player);
-                sessions.restore(player);
+                // A failed restore must never be mistaken for cleanup: the player is
+                // quarantined (kicked, snapshot retained) instead of left playing on round gear.
+                // A deferred (dead) player completes recovery on post-respawn.
+                restoreOrQuarantine(player);
             }
             // Offline participants keep their preserved snapshot (memory + file) for reconnect;
             // recovery removes any stale battlegrounds modifiers before restoring.
@@ -218,12 +220,27 @@ public final class FfaMode implements GameMode {
 
     /** Removes own modifiers, then restores the original state durably. */
     private boolean recoverPlayer(Player player) {
-        market.removeUpgrades(player);
-        boolean restored = sessions.restore(player);
-        if (restored) {
+        RestoreOutcome outcome = restoreOrQuarantine(player);
+        if (outcome == RestoreOutcome.RESTORED) {
             message(player, "<green>Your original inventory was restored.");
         }
-        return restored;
+        return outcome == RestoreOutcome.RESTORED;
+    }
+
+    /**
+     * Removes upgrades and restores the session. A FAILED outcome for a still-online player is
+     * a quarantine: they must not keep playing with an uncertain (temporary/partial) inventory.
+     * The snapshot stays pending, so the next join retries recovery instead of recapturing.
+     */
+    private RestoreOutcome restoreOrQuarantine(Player player) {
+        market.removeUpgrades(player);
+        RestoreOutcome outcome = sessions.restoreOutcome(player);
+        if (outcome == RestoreOutcome.FAILED && player.isOnline()) {
+            player.kick(MINI.deserialize("<red>Your previous session could not be restored; "
+                    + "you were disconnected to protect your items. Rejoin to retry recovery "
+                    + "or contact an administrator (see console)."));
+        }
+        return outcome;
     }
 
     private void clearRoundState() {

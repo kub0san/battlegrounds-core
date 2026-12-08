@@ -113,6 +113,27 @@ class MarketServiceTest {
     }
 
     @Test
+    void cumulativeMaxHealthBonusIsCapped() {
+        var defaults = com.hizeric.battlegrounds.config.PluginSettings.defaults();
+        var offers = java.util.List.of(MarketOffer.maxHealth("vitality",
+                Material.HEART_OF_THE_SEA, 600.0, "<red>Vitality", java.util.List.of(), 10, 0));
+        harness.settings.set(new com.hizeric.battlegrounds.config.PluginSettings(
+                defaults.roundDurationSeconds(), defaults.roundWarningSeconds(),
+                defaults.pauseWhenEmpty(), defaults.protectionEnabled(),
+                defaults.restoreMsPerTick(), defaults.restoreBlocksPerTick(),
+                defaults.restoreChunksPerTick(), null, defaults.startingCredits(),
+                defaults.creditsPerKill(), defaults.kit(), offers, true,
+                defaults.consumables()));
+        harness.credits.award(player.getUniqueId(), 1000);
+
+        assertEquals(PurchaseResult.SUCCESS, harness.market.purchase(player, "vitality"));
+        // 600 + 600 would exceed the 1024 cumulative cap: refused, nothing committed.
+        assertEquals(PurchaseResult.LIMIT_REACHED, harness.market.purchase(player, "vitality"));
+        assertEquals(1, harness.market.upgradeLevel(player.getUniqueId(), "vitality"));
+        assertEquals(990, harness.credits.balance(player.getUniqueId()));
+    }
+
+    @Test
     void removeUpgradesRemovesOnlyBattlegroundsModifiers() {
         harness.credits.award(player.getUniqueId(), 1000);
         assertEquals(PurchaseResult.SUCCESS, harness.market.purchase(player, "vitality"));

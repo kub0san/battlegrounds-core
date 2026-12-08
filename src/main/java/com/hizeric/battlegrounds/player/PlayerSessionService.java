@@ -49,6 +49,18 @@ public final class PlayerSessionService {
         PERSIST_FAILED
     }
 
+    /** Explicit outcome of a restore attempt; callers must handle FAILED as "not restored". */
+    public enum RestoreOutcome {
+        /** State applied, saved and the recovery copy consumed. */
+        RESTORED,
+        /** Player is dead: state applied once where possible, completion waits for respawn. */
+        DEFERRED_UNTIL_RESPAWN,
+        /** Restoration did not complete; the snapshot is retained and must be retried/resolved. */
+        FAILED,
+        /** No validated snapshot exists in memory (never captured, or an unreadable file blocks). */
+        NO_SNAPSHOT
+    }
+
     /** v4 adds absorption and total experience; v2/v3 files still decode with defaults. */
     private static final int FORMAT_VERSION = 4;
 
@@ -65,6 +77,13 @@ public final class PlayerSessionService {
     private final Set<UUID> blocked = new HashSet<>();
     /** Snapshots already applied to a dead player; only health/absorption remain after respawn. */
     private final Set<UUID> appliedWhileDead = new HashSet<>();
+    /**
+     * Snapshots fully applied and saved while alive whose recovery copy could not yet be
+     * consumed. Retries only retry consumption; they never re-apply over newer player data.
+     */
+    private final Set<UUID> applied = new HashSet<>();
+    /** False when the initial directory scan failed: new captures are refused (fail closed). */
+    private boolean recoveryScanComplete = true;
     // Test seam: lets tests observe/replace the saveData() handoff (MockBukkit cannot save).
     private java.util.function.Consumer<Player> saveOperation = Player::saveData;
 
@@ -86,6 +105,13 @@ public final class PlayerSessionService {
         if (blocked.contains(uuid)) {
             logger.warning("Not recapturing " + uuid + ": an unreadable preserved snapshot exists; "
                     + "recover it manually (see console) before their original items are overwritten");
+            return CaptureResult.BLOCKED_UNREADABLE;
+        }
+        if (!recoveryScanComplete) {
+            // The pending-snapshot scan failed at startup, so an existing recovery file for this
+            // player may never have been loaded: capturing now could overwrite it.
+            logger.warning("Not capturing " + uuid + ": the preserved-snapshot scan did not complete; "
+                    + "restart the plugin after fixing the snapshot directory (" + directory + ")");
             return CaptureResult.BLOCKED_UNREADABLE;
         }
         Snapshot snapshot = captureOf(player);
@@ -117,26 +143,38 @@ public final class PlayerSessionService {
     /**
      * Restores and consumes the preserved state. The snapshot is applied, handed off durably via
      * {@code saveData()}, and only then consumed. Any failure retains the snapshot (and its
-     * file) and returns false. A dead player keeps its snapshot: everything except health and
-     * absorption is applied once, and {@link #restore} completes after respawn. A second call
-     * while pending never re-applies the inventory over newer changes.
+     * file). Once a snapshot has been applied and saved, retries only retry consuming the
+     * recovery copy; they never re-apply it over newer player data. A dead player keeps its
+     * snapshot: everything except health and absorption is applied once, and completion happens
+     * after respawn.
      */
     public synchronized boolean restore(Player player) {
-        if (player == null) return false;
+        return restoreOutcome(player) == RestoreOutcome.RESTORED;
+    }
+
+    /** Outcome-explicit restore; see {@link RestoreOutcome}. */
+    public synchronized RestoreOutcome restoreOutcome(Player player) {
+        if (player == null) return RestoreOutcome.FAILED;
         UUID uuid = player.getUniqueId();
         Snapshot snapshot = snapshots.get(uuid);
-        if (snapshot == null) return false;
+        if (snapshot == null) return RestoreOutcome.NO_SNAPSHOT;
         if (player.isDead()) {
-            if (appliedWhileDead.add(uuid)) {
-                try {
-                    apply(player, snapshot);
-                } catch (RuntimeException exception) {
-                    appliedWhileDead.remove(uuid);
-                    logger.log(Level.SEVERE, "Failed restoring preserved state for " + uuid
-                            + " (dead player); snapshot retained for recovery", exception);
-                }
+            if (applied.contains(uuid) || appliedWhileDead.contains(uuid)) {
+                return RestoreOutcome.DEFERRED_UNTIL_RESPAWN;
             }
-            return false;
+            try {
+                apply(player, snapshot);
+                appliedWhileDead.add(uuid);
+                return RestoreOutcome.DEFERRED_UNTIL_RESPAWN;
+            } catch (RuntimeException exception) {
+                logger.log(Level.SEVERE, "Failed restoring preserved state for " + uuid
+                        + " (dead player); snapshot retained for recovery", exception);
+                return RestoreOutcome.FAILED;
+            }
+        }
+        if (applied.contains(uuid)) {
+            // Already applied and saved: only the consumption of the recovery copy is outstanding.
+            return consume(uuid) ? RestoreOutcome.RESTORED : RestoreOutcome.FAILED;
         }
         try {
             apply(player, snapshot);
@@ -156,15 +194,26 @@ public final class PlayerSessionService {
         } catch (RuntimeException exception) {
             logger.log(Level.SEVERE, "Failed restoring preserved state for " + uuid
                     + "; snapshot retained for recovery", exception);
-            return false;
+            return RestoreOutcome.FAILED;
         }
-        // The state is restored, but the recovery copy must be gone too: a stale file applied on
-        // the next restart would overwrite newer player data. Report failure and keep the
-        // snapshot pending if it cannot be consumed.
-        if (!deleteFile(uuid)) return false;
+        // From here on the snapshot is durably applied; retries must not apply it again.
+        applied.add(uuid);
+        if (!consume(uuid)) return RestoreOutcome.FAILED;
+        return RestoreOutcome.RESTORED;
+    }
+
+    /** Consumes the recovery copy for a durably applied snapshot. */
+    private boolean consume(UUID uuid) {
+        if (!consumeFile(uuid)) return false;
         snapshots.remove(uuid);
+        applied.remove(uuid);
         appliedWhileDead.remove(uuid);
         return true;
+    }
+
+    /** True when the startup scan of the recovery directory completed. */
+    public synchronized boolean isRecoveryScanComplete() {
+        return recoveryScanComplete;
     }
 
     /** Restores every currently online player who has a preserved snapshot (shutdown path). */
@@ -257,7 +306,23 @@ public final class PlayerSessionService {
     // ------------------------------------------------------------------ persistence
 
     private void loadPending() {
-        if (directory == null || !Files.isDirectory(directory)) return;
+        if (directory == null) {
+            recoveryScanComplete = false;
+            logger.log(Level.SEVERE, "Preserved-snapshot directory is not configured; "
+                    + "recovery is unavailable and new sessions will be refused");
+            return;
+        }
+        if (!Files.isDirectory(directory)) {
+            // A nonexistent directory is vacuously complete (capture creates it on demand); an
+            // existing non-directory means recovery data may be hiding where we cannot see it.
+            recoveryScanComplete = !Files.exists(directory);
+            if (!recoveryScanComplete) {
+                logger.log(Level.SEVERE, "Preserved-snapshot path " + directory
+                        + " exists but is not a directory; recovery is unavailable "
+                        + "and new sessions will be refused until it is fixed");
+            }
+            return;
+        }
         try (var stream = Files.list(directory)) {
             for (Path file : stream.filter(p -> p.getFileName().toString().endsWith(".yml")).toList()) {
                 String name = file.getFileName().toString();
@@ -282,8 +347,13 @@ public final class PlayerSessionService {
                             + "are blocked until it is resolved", exception);
                 }
             }
-        } catch (IOException exception) {
-            logger.log(Level.WARNING, "Could not scan preserved player snapshots in " + directory, exception);
+        } catch (IOException | RuntimeException exception) {
+            // Fail closed: without a complete scan, a later capture could overwrite a snapshot
+            // that was never loaded into memory.
+            recoveryScanComplete = false;
+            logger.log(Level.SEVERE, "Could not scan preserved player snapshots in " + directory
+                    + "; recovery is unavailable and new sessions will be refused until the "
+                    + "plugin is restarted with a readable directory", exception);
         }
     }
 
@@ -533,22 +603,50 @@ public final class PlayerSessionService {
         return directory.resolve(uuid + ".yml");
     }
 
-    /** @return true when the recovery copy is gone (deleted or tombstoned) */
-    private boolean deleteFile(UUID uuid) {
+    /**
+     * Consumes the recovery copy of an already-applied snapshot. Deletes the file when possible;
+     * otherwise atomically replaces it with a consumed tombstone (startup deletes tombstones
+     * unread) and removes that. Only when both fail is the snapshot left pending.
+     *
+     * @return true when the recovery copy can never be applied again
+     */
+    private boolean consumeFile(UUID uuid) {
+        Path dest = fileFor(uuid);
         try {
-            if (Files.deleteIfExists(fileFor(uuid))) return true;
-            // Not deleted (or never written): replace with a consumed tombstone so a later
-            // startup can never resurrect this already-restored snapshot.
+            if (Files.deleteIfExists(dest)) return true;
+        } catch (IOException ignored) {
+            // fall through to the tombstone
+        }
+        try {
+            Files.createDirectories(directory);
             YamlConfiguration tombstone = new YamlConfiguration();
             tombstone.set("consumed", true);
-            tombstone.save(fileFor(uuid).toFile());
-            return true;
-        } catch (IOException exception) {
+            Path tmp = directory.resolve(uuid + ".yml.tombstone.tmp");
+            try (OutputStream out = Files.newOutputStream(tmp,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE)) {
+                out.write(tombstone.saveToString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.flush();
+            }
+            forceFile(tmp);
+            try {
+                Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException | RuntimeException exception) {
             logger.log(Level.SEVERE, "Restored " + uuid + " but could not delete or tombstone its "
                     + "snapshot file in " + directory + "; it stays pending and must be removed by hand: "
-                    + fileFor(uuid).toFile(), exception);
+                    + dest.toFile(), exception);
             return false;
         }
+        // The tombstone is durable: even if removing it fails now, startup deletes it unread.
+        try {
+            Files.deleteIfExists(dest);
+        } catch (IOException ignored) {
+            // self-healed on the next startup scan
+        }
+        return true;
     }
 
     private static ItemStack copy(ItemStack stack) {

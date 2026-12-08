@@ -196,6 +196,61 @@ class PlayerSessionServiceTest {
     }
 
     @Test
+    void deadPlayerOutcomeIsDeferredUntilRespawn() {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+        sessions.capture(player);
+        giveKit(player);
+        player.setHealth(0);
+
+        assertEquals(PlayerSessionService.RestoreOutcome.DEFERRED_UNTIL_RESPAWN,
+                sessions.restoreOutcome(player));
+        assertTrue(sessions.hasSnapshot(player.getUniqueId()));
+
+        player.respawn();
+        assertEquals(PlayerSessionService.RestoreOutcome.RESTORED, sessions.restoreOutcome(player));
+        assertEquals(PlayerSessionService.RestoreOutcome.NO_SNAPSHOT, sessions.restoreOutcome(player));
+    }
+
+    @Test
+    void retryAfterFailedConsumptionDoesNotReapplyTheSnapshot() throws Exception {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 3));
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+        Path file = tempDir.resolve(player.getUniqueId() + ".yml");
+        Files.delete(file);
+        Files.createDirectory(file);
+        Files.writeString(file.resolve("keep.txt"), "x");
+        giveKit(player);
+
+        // Applied and saved, but the recovery copy cannot be consumed yet.
+        assertFalse(sessions.restore(player));
+
+        // The player plays on and obtains something new...
+        player.getInventory().setItem(0, new ItemStack(Material.EMERALD, 5));
+        // ...then the recovery file becomes consumable again.
+        Files.delete(file.resolve("keep.txt"));
+        Files.delete(file);
+        Files.createFile(file);
+
+        assertTrue(sessions.restore(player));
+        // The retry only consumes the record; it must never overwrite the newer inventory.
+        assertEquals(Material.EMERALD, player.getInventory().getItem(0).getType());
+        assertEquals(5, player.getInventory().getItem(0).getAmount());
+    }
+
+    @Test
+    void unreadableRecoveryDirectoryRefusesNewCaptures() throws Exception {
+        Path notADirectory = tempDir.resolve("not-a-directory");
+        Files.writeString(notADirectory, "x");
+        PlayerSessionService broken = new PlayerSessionService(notADirectory, Logger.getLogger("test"));
+        PlayerMock player = server.addPlayer();
+
+        assertFalse(broken.isRecoveryScanComplete());
+        assertEquals(CaptureResult.BLOCKED_UNREADABLE, broken.capture(player));
+    }
+
+    @Test
     void corruptSnapshotBlocksRecaptureAndIsRetained() throws Exception {
         PlayerMock player = server.addPlayer();
         Path file = tempDir.resolve(player.getUniqueId() + ".yml");
@@ -239,13 +294,14 @@ class PlayerSessionServiceTest {
     }
 
     @Test
-    void persistFailureIsReportedAndNothingIsRetained() throws Exception {
+    void unreadableDirectoryRefusesCaptureAndRetainsNothing() throws Exception {
         Path notADirectory = tempDir.resolve("not-a-dir");
         Files.writeString(notADirectory, "x");
         PlayerSessionService broken = new PlayerSessionService(notADirectory, Logger.getLogger("test"));
         PlayerMock player = server.addPlayer();
 
-        assertEquals(CaptureResult.PERSIST_FAILED, broken.capture(player));
+        // The failed startup scan fails closed: blocked before any persist is attempted.
+        assertEquals(CaptureResult.BLOCKED_UNREADABLE, broken.capture(player));
         assertFalse(broken.hasSnapshot(player.getUniqueId()));
     }
 

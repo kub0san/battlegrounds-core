@@ -221,7 +221,8 @@ public final class ArenaProtection implements Listener {
             event.setCancelled(true);
             return;
         }
-        if (movesCaptured(event.getBlocks())) event.setCancelled(true);
+        if (movesProtectedStructure(region, event.getBlock(), event.getBlocks(),
+                event.getDirection(), false)) event.setCancelled(true);
     }
 
     @EventHandler(ignoreCancelled = true)
@@ -232,7 +233,8 @@ public final class ArenaProtection implements Listener {
             event.setCancelled(true);
             return;
         }
-        if (movesCaptured(event.getBlocks())) event.setCancelled(true);
+        if (movesProtectedStructure(region, event.getBlock(), event.getBlocks(),
+                event.getDirection(), true)) event.setCancelled(true);
     }
 
     private static boolean pistonTouchesArena(ArenaRegion region, Block piston,
@@ -363,12 +365,24 @@ public final class ArenaProtection implements Listener {
         }
     }
 
-    private boolean movesCaptured(List<Block> blocks) {
-        if (!protectionEnabled() || blocks.isEmpty()) return false;
-        ArenaRegion region = eventRegion();
-        if (region == null) return false;
+    /**
+     * Normal protection for pistons: cancel when the piston, a moved block, or a moved block's
+     * destination is protected structure. Checking only sources lets a piston outside the arena
+     * shove blocks into (or pull them out of) the captured footprint.
+     */
+    private boolean movesProtectedStructure(ArenaRegion region, Block piston,
+                                            List<Block> blocks, BlockFace direction,
+                                            boolean retract) {
+        if (!protectionEnabled() || region == null) return false;
+        if (isProtectedBlock(region, piston)) return true;
+        BlockFace movement = retract ? direction.getOppositeFace() : direction;
         for (Block block : blocks) {
             if (isProtectedBlock(region, block)) return true;
+            Block destination = block.getRelative(movement);
+            if (inside(region, destination)
+                    && isProtectedAt(destination.getX(), destination.getY(), destination.getZ())) {
+                return true;
+            }
         }
         return false;
     }

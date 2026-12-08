@@ -407,12 +407,17 @@ public final class LoadoutService {
         return overflow;
     }
 
-    /** Overwrites the player's live inventory with the composed authoritative state. */
+    /**
+     * Overwrites the player's live inventory with the composed authoritative state. The
+     * composition is validated before anything is touched: on overflow the live inventory
+     * (including the cursor) is left exactly as it was and false is returned.
+     */
     public boolean applyTo(Player player) {
         if (player == null) return false;
         RoundPlayerState state = states.get(player.getUniqueId());
         if (state == null) return false;
         Composed composed = compose(state);
+        if (composed.overflow()) return false;
         // The composed state has no cursor slot: anything held on the cursor is not part of
         // the authoritative loadout and must not survive (or duplicate through) an overwrite.
         try {
@@ -424,7 +429,7 @@ public final class LoadoutService {
         inventory.setStorageContents(cloneArray(composed.storage(), KitDefinition.STORAGE_SIZE));
         inventory.setArmorContents(cloneArray(composed.armor(), KitDefinition.ARMOR_SIZE));
         inventory.setItemInOffHand(composed.offhand() == null ? null : composed.offhand().clone());
-        return !composed.overflow();
+        return true;
     }
 
     static ItemStack[] cloneArray(ItemStack[] source, int size) {

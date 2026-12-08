@@ -111,6 +111,28 @@ class LoadoutServiceTest {
     }
 
     @Test
+    void failedCompositionLeavesTheLiveInventoryUntouched() {
+        ItemStack[] storage = new ItemStack[36];
+        for (int i = 0; i < storage.length; i++) storage[i] = stack(Material.STONE, 64);
+        PlayerMock mock = server.addPlayer();
+        loadouts.startPlayer(mock.getUniqueId(),
+                new BaseKitAssignment("ffa", storage, new ItemStack[4], null,
+                        Map.of(stack(Material.ARROW, 1), 16)),
+                PurchasedEquipment.empty());
+        mock.getInventory().setItem(0, stack(Material.DIAMOND, 1));
+        mock.setItemOnCursor(stack(Material.EMERALD, 1));
+
+        // The arrows have nowhere to go: composition overflows and must not project at all.
+        assertFalse(loadouts.applyTo(mock));
+
+        org.junit.jupiter.api.Assertions.assertEquals(Material.DIAMOND,
+                mock.getInventory().getItem(0).getType());
+        org.junit.jupiter.api.Assertions.assertEquals(Material.EMERALD,
+                mock.getItemOnCursor().getType());
+        org.junit.jupiter.api.Assertions.assertNull(mock.getInventory().getItem(1));
+    }
+
+    @Test
     void arrangementCommitConservesPurchasedDurablesOnly() {
         ItemStack[] purchasedStorage = new ItemStack[36];
         purchasedStorage[3] = stack(Material.SHIELD, 1);

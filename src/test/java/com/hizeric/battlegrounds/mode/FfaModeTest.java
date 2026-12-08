@@ -1,6 +1,7 @@
 package com.hizeric.battlegrounds.mode;
 
 import com.hizeric.battlegrounds.round.EndReason;
+import com.hizeric.battlegrounds.round.RoundState;
 import com.hizeric.battlegrounds.round.RoundTestHarness;
 import org.bukkit.Material;
 import org.bukkit.inventory.ItemStack;
@@ -10,9 +11,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockbukkit.mockbukkit.entity.PlayerMock;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FfaModeTest {
@@ -44,7 +47,7 @@ class FfaModeTest {
                 new java.util.ArrayList<org.bukkit.inventory.ItemStack>(), 7,
                 net.kyori.adventure.text.Component.text("died"),
                 false);
-        new com.hizeric.battlegrounds.round.RoundListener(harness.service, harness.loadouts).onDeath(event);
+        new com.hizeric.battlegrounds.round.RoundListener(harness.service, harness.loadouts, harness.gui).onDeath(event);
 
         // XP policy: round deaths neither drop orbs into the arena nor lose progress;
         // the original XP state is restored from the session snapshot on exit.
@@ -186,5 +189,35 @@ class FfaModeTest {
 
         assertEquals(0, harness.credits.balance(killer.getUniqueId()));
         assertEquals(0, harness.mode.kills(killer.getUniqueId()));
+    }
+
+    /** Makes the recovery file impossible to delete or tombstone (non-empty directory). */
+    private void blockSnapshotConsumption(PlayerMock player) throws Exception {
+        Path file = tempDir.resolve("player-snapshots").resolve(player.getUniqueId() + ".yml");
+        Files.deleteIfExists(file);
+        Files.createDirectory(file);
+        Files.writeString(file.resolve("keep.txt"), "x");
+    }
+
+    @Test
+    void failedRestoreAtRoundEndQuarantinesThePlayer() throws Exception {
+        blockSnapshotConsumption(victim);
+
+        harness.service.endRound(EndReason.ADMIN);
+
+        // Not left playing on an uncertain inventory: disconnected, snapshot still pending.
+        assertFalse(victim.isOnline());
+        assertTrue(harness.sessions.hasPending(victim.getUniqueId()));
+        assertEquals(RoundState.RESTORING, harness.service.round().state());
+    }
+
+    @Test
+    void failedRestoreOnLeaveQuarantinesThePlayer() throws Exception {
+        blockSnapshotConsumption(killer);
+
+        harness.service.leave(killer);
+
+        assertFalse(killer.isOnline());
+        assertTrue(harness.sessions.hasPending(killer.getUniqueId()));
     }
 }

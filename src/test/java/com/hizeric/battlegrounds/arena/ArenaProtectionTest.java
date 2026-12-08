@@ -11,6 +11,8 @@ import org.bukkit.block.BlockFace;
 import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockPistonExtendEvent;
+import org.bukkit.event.block.BlockPistonRetractEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -56,6 +58,31 @@ class ArenaProtectionTest {
     @AfterEach
     void tearDown() {
         MockBukkit.unmock();
+    }
+
+    @Test
+    void pistonPushingIntoACapturedCellIsCancelled() {
+        // Piston and pushed block sit outside the footprint; only the destination is captured.
+        BlockPistonExtendEvent event = new BlockPistonExtendEvent(world.getBlockAt(-1, 61, 1),
+                List.of(world.getBlockAt(0, 61, 1)), BlockFace.EAST);
+        server.getPluginManager().callEvent(event);
+        assertTrue(event.isCancelled());
+    }
+
+    @Test
+    void pistonRetractingIntoACapturedCellIsCancelled() {
+        BlockPistonRetractEvent event = new BlockPistonRetractEvent(world.getBlockAt(-1, 61, 1),
+                List.of(world.getBlockAt(0, 61, 1)), BlockFace.WEST);
+        server.getPluginManager().callEvent(event);
+        assertTrue(event.isCancelled());
+    }
+
+    @Test
+    void pistonMovingBlocksAwayFromCapturedStructureIsAllowed() {
+        BlockPistonExtendEvent event = new BlockPistonExtendEvent(world.getBlockAt(2, 61, 1),
+                List.of(world.getBlockAt(0, 61, 1)), BlockFace.WEST);
+        server.getPluginManager().callEvent(event);
+        assertFalse(event.isCancelled());
     }
 
     @Test

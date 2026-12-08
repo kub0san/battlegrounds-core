@@ -78,6 +78,11 @@ public final class GuiService {
         }
     }
 
+    /** True while a plugin menu is registered for this player (its open event is exempt). */
+    public boolean hasOpenMenu(Player player) {
+        return player != null && openMenus.containsKey(player.getUniqueId());
+    }
+
     public void closeAll() {
         for (UUID uuid : Set.copyOf(openMenus.keySet())) {
             Player player = Bukkit.getPlayer(uuid);

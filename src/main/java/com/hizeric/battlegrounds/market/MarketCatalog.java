@@ -133,7 +133,10 @@ public final class MarketCatalog {
         }
         String name = entry.get("name") == null ? null : String.valueOf(entry.get("name"));
         List<String> lore = stringList(entry.get("lore"));
-        int maxPurchases = intValue(entry.get("max-purchases"), 0);
+        // Absent means unlimited (0); present-but-invalid must skip the offer, never fall back
+        // to unlimited.
+        int maxPurchases = entry.containsKey("max-purchases")
+                ? intValue(entry.get("max-purchases"), -1) : 0;
         if (maxPurchases < 0) {
             // 0 means unlimited, so a negative value must never silently become unlimited.
             logger.warning("ffa.market offer '" + id + "' has negative max-purchases ("
@@ -156,7 +159,8 @@ public final class MarketCatalog {
             logger.warning("ffa.market offer '" + id + "' has unknown type '" + type + "'; skipped");
             return null;
         }
-        int amount = intValue(entry.get("amount"), 1);
+        int amount = entry.containsKey("amount")
+                ? intValue(entry.get("amount"), -1) : 1;
         if (amount < 1 || amount > material.getMaxStackSize()) {
             logger.warning("ffa.market offer '" + id + "' amount " + amount + " is outside [1, "
                     + material.getMaxStackSize() + "]; skipped");
@@ -165,8 +169,20 @@ public final class MarketCatalog {
         return MarketOffer.item(id, material, amount, name, lore, price, maxPurchases);
     }
 
+    /**
+     * Strict integer reading: only finite, integral values inside the int range are accepted.
+     * Decimals, NaN, infinity and overflow fall back instead of silently truncating (a NaN
+     * price must never become a free offer, nor a NaN limit unlimited).
+     */
     private static int intValue(Object value, int fallback) {
-        if (value instanceof Number number) return number.intValue();
+        if (value instanceof Number number) {
+            double numberValue = number.doubleValue();
+            if (!Double.isFinite(numberValue) || numberValue != Math.floor(numberValue)
+                    || numberValue < Integer.MIN_VALUE || numberValue > Integer.MAX_VALUE) {
+                return fallback;
+            }
+            return (int) numberValue;
+        }
         if (value instanceof String text) {
             try {
                 return Integer.parseInt(text.trim());
@@ -178,10 +194,14 @@ public final class MarketCatalog {
     }
 
     private static double doubleValue(Object value, double fallback) {
-        if (value instanceof Number number) return number.doubleValue();
+        if (value instanceof Number number) {
+            double numberValue = number.doubleValue();
+            return Double.isFinite(numberValue) ? numberValue : fallback;
+        }
         if (value instanceof String text) {
             try {
-                return Double.parseDouble(text.trim());
+                double parsed = Double.parseDouble(text.trim());
+                return Double.isFinite(parsed) ? parsed : fallback;
             } catch (NumberFormatException ignored) {
                 return fallback;
             }

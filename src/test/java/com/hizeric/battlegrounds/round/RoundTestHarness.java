@@ -46,6 +46,7 @@ public final class RoundTestHarness {
     public final MarketService market;
     public final PlayerSessionService sessions;
     public final FfaMode mode;
+    public final com.hizeric.battlegrounds.gui.GuiService gui;
 
     public RoundTestHarness(Path tempDir) {
         server = MockBukkit.mock();
@@ -80,7 +81,9 @@ public final class RoundTestHarness {
         service = new RoundService(plugin, settings, store, snapshots, status, restore,
                 protection, mode, new RestoreProgress());
         market.bindRound(service::round);
-        server.getPluginManager().registerEvents(new RoundListener(service, loadouts), plugin);
+        gui = new com.hizeric.battlegrounds.gui.GuiService(plugin, service, credits, loadouts, market);
+        mode.attachGui(gui);
+        server.getPluginManager().registerEvents(new RoundListener(service, loadouts, gui), plugin);
     }
 
     public RoundService emptyArenaService(Path tempDir) {

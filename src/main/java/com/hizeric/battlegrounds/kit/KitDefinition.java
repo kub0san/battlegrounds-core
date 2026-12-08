@@ -127,8 +127,16 @@ public final class KitDefinition {
         return new ItemStack(material, clamped);
     }
 
+    /** Strict like the market parser: finite, integral, in-range only; anything else falls back. */
     private static int intValue(Object value, int fallback) {
-        if (value instanceof Number number) return number.intValue();
+        if (value instanceof Number number) {
+            double numberValue = number.doubleValue();
+            if (!Double.isFinite(numberValue) || numberValue != Math.floor(numberValue)
+                    || numberValue < Integer.MIN_VALUE || numberValue > Integer.MAX_VALUE) {
+                return fallback;
+            }
+            return (int) numberValue;
+        }
         if (value instanceof String text) {
             try {
                 return Integer.parseInt(text.trim());

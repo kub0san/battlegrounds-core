@@ -55,8 +55,7 @@ class LoadoutEditorMenuTest {
 
     @Test
     void editorShowsPurchasedEquipmentButNotBaseKit() {
-        GuiService gui = new GuiService(harness.plugin, harness.service, harness.credits,
-                harness.loadouts, harness.market);
+        GuiService gui = harness.gui;
         harness.service.join(harness.player);
         harness.credits.award(harness.player.getUniqueId(), 1000);
         assertTrue(harness.market.purchase(harness.player, "shield")
@@ -78,8 +77,7 @@ class LoadoutEditorMenuTest {
 
     @Test
     void participantOpensMarketInMockBukkit() {
-        GuiService gui = new GuiService(harness.plugin, harness.service, harness.credits,
-                harness.loadouts, harness.market);
+        GuiService gui = harness.gui;
         harness.service.join(harness.player);
 
         assertTrue(gui.openMarket(harness.player));
