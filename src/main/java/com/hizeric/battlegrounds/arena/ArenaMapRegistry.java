@@ -133,10 +133,17 @@ public final class ArenaMapRegistry {
 
         UUID worldId = null;
         String rawWorldId = node.getString("world-id", "");
-        try {
-            if (rawWorldId != null && !rawWorldId.isBlank()) worldId = UUID.fromString(rawWorldId);
-        } catch (IllegalArgumentException ignored) {
-            // an unreadable id is treated as absent
+        if (rawWorldId != null && !rawWorldId.isBlank()) {
+            try {
+                worldId = UUID.fromString(rawWorldId);
+            } catch (IllegalArgumentException malformed) {
+                // A present-but-malformed identity must fail closed: silently falling back to
+                // the world name could adopt a different world's UUID than the map was built for.
+                // Only a missing/blank id gets the legacy name-based resolution below.
+                logger.severe("Arena map '" + id + "' has a malformed world-id '" + rawWorldId
+                        + "'; the map is disabled until arena.yml is repaired.");
+                return null;
+            }
         }
         World world = null;
         if (worldId != null) {

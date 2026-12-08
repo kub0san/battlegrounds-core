@@ -77,7 +77,8 @@ public final class RoundTestHarness {
         kits = new KitService(settings::get);
         market = new MarketService(plugin, settings::get, credits, loadouts);
         sessions = new PlayerSessionService(tempDir.resolve("player-snapshots"), Logger.getLogger("test"));
-        mode = new FfaMode(credits, loadouts, kits, market, sessions, settings::get);
+        mode = new FfaMode(credits, loadouts, kits, market, sessions, settings::get,
+                Logger.getLogger("test"));
         service = new RoundService(plugin, settings, store, snapshots, status, restore,
                 protection, mode, new RestoreProgress());
         market.bindRound(service::round);

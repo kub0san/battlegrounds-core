@@ -14,6 +14,8 @@ public final class RoundPlayerState {
     private BaseKitAssignment baseKit;
     private PurchasedEquipment purchased;
     private final Map<String, Integer> upgrades;
+    /** True once this state has been projected into a live round inventory (harvest gate). */
+    private boolean deployed;
 
     public RoundPlayerState(BaseKitAssignment baseKit, PurchasedEquipment purchased,
                             Map<String, Integer> upgrades) {
@@ -36,6 +38,20 @@ public final class RoundPlayerState {
     }
 
     public RoundPlayerState copy() {
-        return new RoundPlayerState(baseKit.copy(), purchased.copy(), upgrades);
+        RoundPlayerState copy = new RoundPlayerState(baseKit.copy(), purchased.copy(), upgrades);
+        copy.deployed = deployed;
+        return copy;
+    }
+
+    public boolean isDeployed() {
+        return deployed;
+    }
+
+    public void markDeployed() {
+        deployed = true;
+    }
+
+    public void markUndeployed() {
+        deployed = false;
     }
 }

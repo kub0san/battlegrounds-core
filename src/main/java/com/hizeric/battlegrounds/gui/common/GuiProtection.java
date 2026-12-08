@@ -49,9 +49,12 @@ public final class GuiProtection {
     }
 
     /**
-     * Staged editor screen: only editable top slots accept vanilla movement. Collect-to-cursor,
-     * number-key swaps into the screen, shift-clicks from the player's inventory into the
-     * screen, and drags touching non-editable screen slots are all cancelled.
+     * Staged editor screen: only editable top slots accept vanilla movement. The player's own
+     * (bottom) inventory is frozen for the duration — any click or drag touching it is cancelled,
+     * so real items can never be moved into the staged top inventory (and lost on discard) or
+     * staged items moved out. Collect-to-cursor, number-key swaps into the screen, shift-clicks
+     * from the player's inventory into the screen, and drags touching non-editable screen slots
+     * are all cancelled.
      */
     public static void editable(ChestGui chest, BooleanSupplier eligible,
                                 IntPredicate editableSlot, int topSize) {
@@ -71,7 +74,8 @@ public final class GuiProtection {
                 return;
             }
             int raw = event.getRawSlot();
-            if (action == InventoryAction.MOVE_TO_OTHER_INVENTORY && raw >= topSize) {
+            if (raw >= topSize) {
+                // Bottom inventory is read-only while staging: nothing enters or leaves it.
                 event.setCancelled(true);
                 return;
             }
@@ -87,7 +91,7 @@ public final class GuiProtection {
         });
         chest.setOnGlobalDrag(event -> {
             for (int raw : event.getRawSlots()) {
-                if (raw >= 0 && raw < topSize && !editableSlot.test(raw)) {
+                if (raw >= topSize || (raw >= 0 && raw < topSize && !editableSlot.test(raw))) {
                     event.setCancelled(true);
                     return;
                 }

@@ -14,6 +14,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RoundTest {
 
     @Test
+    void abortStartOnlyWorksForAnEmptyRunningRound() {
+        Round round = new Round(new RoundClock());
+
+        assertFalse(round.abortStart());
+        assertTrue(round.start(60));
+        assertTrue(round.abortStart());
+        assertEquals(RoundState.IDLE, round.state());
+
+        assertTrue(round.join(UUID.randomUUID(), 60));
+        assertFalse(round.abortStart());
+    }
+
+    @Test
     void joinFromIdleStartsRoundAndIncrementsNumber() {
         Round round = new Round(new RoundClock());
         UUID player = UUID.randomUUID();

@@ -57,6 +57,8 @@ public final class PlayerSessionService {
         DEFERRED_UNTIL_RESPAWN,
         /** Restoration did not complete; the snapshot is retained and must be retried/resolved. */
         FAILED,
+        /** A recovery file exists but is unreadable/corrupt: the player's item ownership is unsafe. */
+        BLOCKED_UNREADABLE,
         /** No validated snapshot exists in memory (never captured, or an unreadable file blocks). */
         NO_SNAPSHOT
     }
@@ -157,7 +159,11 @@ public final class PlayerSessionService {
         if (player == null) return RestoreOutcome.FAILED;
         UUID uuid = player.getUniqueId();
         Snapshot snapshot = snapshots.get(uuid);
-        if (snapshot == null) return RestoreOutcome.NO_SNAPSHOT;
+        if (snapshot == null) {
+            // An unreadable recovery record is NOT "no snapshot": the player's inventory
+            // ownership is uncertain and callers must quarantine them.
+            return blocked.contains(uuid) ? RestoreOutcome.BLOCKED_UNREADABLE : RestoreOutcome.NO_SNAPSHOT;
+        }
         if (player.isDead()) {
             if (applied.contains(uuid) || appliedWhileDead.contains(uuid)) {
                 return RestoreOutcome.DEFERRED_UNTIL_RESPAWN;

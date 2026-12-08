@@ -56,7 +56,7 @@ public final class BattlegroundsCore extends JavaPlugin {
         MarketService market = new MarketService(this, settings::get, credits, loadouts);
         PlayerSessionService sessions = new PlayerSessionService(
                 Path.of(getDataFolder().getPath(), "player-snapshots"), getLogger());
-        FfaMode mode = new FfaMode(credits, loadouts, kits, market, sessions, settings::get);
+        FfaMode mode = new FfaMode(credits, loadouts, kits, market, sessions, settings::get, getLogger());
 
         rounds = new RoundService(this, settings, arenaStore, snapshots, arenaStatus, engine,
                 protection, mode, new RestoreProgress());

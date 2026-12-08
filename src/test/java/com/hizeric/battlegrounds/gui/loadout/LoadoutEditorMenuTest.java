@@ -85,4 +85,19 @@ class LoadoutEditorMenuTest {
         assertFalse(harness.player.getOpenInventory().getTopInventory()
                 .equals(harness.player.getInventory()));
     }
+
+    @Test
+    void editorFreezesThePlayersOwnInventory() {
+        GuiService gui = harness.gui;
+        harness.service.join(harness.player);
+
+        assertTrue(gui.openLoadout(harness.player));
+
+        // Six-row editor: raw slot 54 is the first bottom-inventory slot. Moving real items
+        // into the staged top (or staged items out) must be impossible while it is open.
+        var view = harness.player.getOpenInventory();
+        var bottomClick = harness.player.simulateInventoryClick(
+                view, org.bukkit.event.inventory.ClickType.LEFT, 54);
+        assertTrue(bottomClick.isCancelled());
+    }
 }

@@ -41,6 +41,7 @@ public final class FfaMode implements GameMode {
     private final MarketService market;
     private final PlayerSessionService sessions;
     private final Supplier<PluginSettings> settings;
+    private final java.util.logging.Logger logger;
 
     private final Map<UUID, Integer> kills = new HashMap<>();
     private final Map<UUID, Integer> deaths = new HashMap<>();
@@ -51,13 +52,14 @@ public final class FfaMode implements GameMode {
 
     public FfaMode(CreditService credits, LoadoutService loadouts, KitService kits,
                    MarketService market, PlayerSessionService sessions,
-                   Supplier<PluginSettings> settings) {
+                   Supplier<PluginSettings> settings, java.util.logging.Logger logger) {
         this.credits = credits;
         this.loadouts = loadouts;
         this.kits = kits;
         this.market = market;
         this.sessions = sessions;
         this.settings = settings;
+        this.logger = logger == null ? java.util.logging.Logger.getLogger("battlegrounds-core") : logger;
     }
 
     /** Late-wired by the composition root (GuiService needs the market/loadout services). */
@@ -134,6 +136,8 @@ public final class FfaMode implements GameMode {
         closeGui(player);
         loadouts.reconcileConsumables(player);
         restoreOrQuarantine(player);
+        // The live inventory is the player's originals again; a rejoin must not harvest it.
+        loadouts.markUndeployed(player.getUniqueId());
         // Credits/loadout intentionally retained: a mid-round rejoin resumes them.
         // They are discarded only at round end.
     }
@@ -187,12 +191,19 @@ public final class FfaMode implements GameMode {
     public void onRoundEnd(RoundResult result) {
         for (UUID uuid : result.participants()) {
             Player player = Bukkit.getPlayer(uuid);
-            if (player != null) {
+            if (player == null) continue;
+            // Per-player isolation: one participant's cleanup failure must not skip the rest
+            // (the arena reopening on partially cleaned-up players is what we must avoid).
+            try {
                 closeGui(player);
                 // A failed restore must never be mistaken for cleanup: the player is
                 // quarantined (kicked, snapshot retained) instead of left playing on round gear.
                 // A deferred (dead) player completes recovery on post-respawn.
                 restoreOrQuarantine(player);
+            } catch (RuntimeException exception) {
+                logger.log(java.util.logging.Level.SEVERE,
+                        "Failed cleaning up participant " + uuid + " at round end", exception);
+                quarantineKick(player);
             }
             // Offline participants keep their preserved snapshot (memory + file) for reconnect;
             // recovery removes any stale battlegrounds modifiers before restoring.
@@ -204,9 +215,15 @@ public final class FfaMode implements GameMode {
     public void onDisable() {
         if (gui != null) gui.closeAll();
         for (Player player : Bukkit.getOnlinePlayers()) {
-            if (sessions.hasSnapshot(player.getUniqueId())) market.removeUpgrades(player);
+            if (!sessions.hasSnapshot(player.getUniqueId())) continue;
+            try {
+                restoreOrQuarantine(player);
+            } catch (RuntimeException exception) {
+                logger.log(java.util.logging.Level.SEVERE,
+                        "Failed restoring " + player.getUniqueId() + " on disable", exception);
+                quarantineKick(player);
+            }
         }
-        sessions.restoreAllOnline();
         clearRoundState();
     }
 
@@ -235,12 +252,21 @@ public final class FfaMode implements GameMode {
     private RestoreOutcome restoreOrQuarantine(Player player) {
         market.removeUpgrades(player);
         RestoreOutcome outcome = sessions.restoreOutcome(player);
-        if (outcome == RestoreOutcome.FAILED && player.isOnline()) {
+        if ((outcome == RestoreOutcome.FAILED || outcome == RestoreOutcome.BLOCKED_UNREADABLE)
+                && player.isOnline()) {
+            quarantineKick(player);
+        }
+        return outcome;
+    }
+
+    private static void quarantineKick(Player player) {
+        try {
             player.kick(MINI.deserialize("<red>Your previous session could not be restored; "
                     + "you were disconnected to protect your items. Rejoin to retry recovery "
                     + "or contact an administrator (see console)."));
+        } catch (RuntimeException ignored) {
+            // already gone; the pending snapshot still blocks any new session
         }
-        return outcome;
     }
 
     private void clearRoundState() {

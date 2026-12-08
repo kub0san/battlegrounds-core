@@ -311,16 +311,39 @@ public final class BgCommand implements BasicCommand {
     private void setHub(CommandSender sender) {
         if (!requireAdmin(sender)) return;
         Player player = playerSender(sender);
-        if (player == null) return;
+        if (player == null || blockedWhileLive(sender)) return;
         Location at = player.getLocation();
+        ArenaRegion region = arenaStore.region();
+        if (region != null && region.contains(at)) {
+            msg(sender, "<red>The hub must be outside the arena footprint.");
+            return;
+        }
         var config = plugin.getConfig();
+        String prevWorld = config.getString("hub.world", "");
+        double prevX = config.getDouble("hub.x", 0.5);
+        double prevY = config.getDouble("hub.y", 64.0);
+        double prevZ = config.getDouble("hub.z", 0.5);
+        double prevYaw = config.getDouble("hub.yaw", 0.0);
+        double prevPitch = config.getDouble("hub.pitch", 0.0);
         config.set("hub.world", at.getWorld() == null ? "" : at.getWorld().getName());
         config.set("hub.x", at.getX());
         config.set("hub.y", at.getY());
         config.set("hub.z", at.getZ());
         config.set("hub.yaw", (double) at.getYaw());
         config.set("hub.pitch", (double) at.getPitch());
-        plugin.saveConfig();
+        try {
+            config.save(new java.io.File(plugin.getDataFolder(), "config.yml"));
+        } catch (IOException e) {
+            // Persist-or-revert: memory must never claim a hub that did not reach disk.
+            config.set("hub.world", prevWorld);
+            config.set("hub.x", prevX);
+            config.set("hub.y", prevY);
+            config.set("hub.z", prevZ);
+            config.set("hub.yaw", prevYaw);
+            config.set("hub.pitch", prevPitch);
+            msg(sender, "<red>Could not save config.yml; hub unchanged.");
+            return;
+        }
         settings.set(PluginSettings.from(config, plugin.getLogger()));
         msg(sender, "<green>Hub point saved.");
     }

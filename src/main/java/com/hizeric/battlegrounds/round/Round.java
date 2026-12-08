@@ -78,6 +78,16 @@ public final class Round {
         return result;
     }
 
+    /**
+     * RUNNING -> IDLE for rolling back a start whose {@code onRoundStart} callback failed
+     * before anyone joined. Refused once anyone is deployed.
+     */
+    public boolean abortStart() {
+        if (state != RoundState.RUNNING || !participants.isEmpty()) return false;
+        state = RoundState.IDLE;
+        return true;
+    }
+
     /** IDLE -> RESTORING, for the startup reconcile. */
     public boolean recover() {
         if (state != RoundState.IDLE) return false;

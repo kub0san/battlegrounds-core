@@ -118,8 +118,14 @@ public final class KitDefinition {
             logger.warning(where + " entry has unknown/non-item material '" + materialName + "'; skipped");
             return null;
         }
-        int amount = intValue(entry.get("amount"), 1);
-        int clamped = Math.max(1, Math.min(material.getMaxStackSize(), amount));
+        // Supplied-but-invalid amounts skip the entry (like the market parser); only a missing
+        // amount defaults to 1. Oversized amounts clamp to the stack limit with a warning.
+        int amount = entry.containsKey("amount") ? intValue(entry.get("amount"), -1) : 1;
+        if (amount < 1) {
+            logger.warning(where + " amount " + entry.get("amount") + " is invalid; entry skipped");
+            return null;
+        }
+        int clamped = Math.min(material.getMaxStackSize(), amount);
         if (clamped != amount) {
             logger.warning(where + " amount " + amount + " is outside [1, "
                     + material.getMaxStackSize() + "]; using " + clamped);

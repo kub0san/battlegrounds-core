@@ -39,6 +39,47 @@ class ArenaStoreTest {
     }
 
     @Test
+    void malformedWorldIdDisablesTheMap() {
+        server.addSimpleWorld("arena");
+        var registry = new ArenaMapRegistry(java.util.logging.Logger.getLogger("test"));
+        var root = new org.bukkit.configuration.file.YamlConfiguration();
+        root.set("active", "default");
+        root.set("maps.default.world", "arena");
+        root.set("maps.default.world-id", "not-a-uuid");
+        root.set("maps.default.min.x", 0);
+        root.set("maps.default.min.y", 60);
+        root.set("maps.default.min.z", 0);
+        root.set("maps.default.max.x", 15);
+        root.set("maps.default.max.y", 70);
+        root.set("maps.default.max.z", 15);
+
+        registry.load(root);
+
+        assertTrue(registry.ids().isEmpty(),
+                "a malformed world-id must fail closed, not fall back to the world name");
+    }
+
+    @Test
+    void blankWorldIdStillResolvesByWorldName() {
+        server.addSimpleWorld("arena");
+        var registry = new ArenaMapRegistry(java.util.logging.Logger.getLogger("test"));
+        var root = new org.bukkit.configuration.file.YamlConfiguration();
+        root.set("active", "default");
+        root.set("maps.default.world", "arena");
+        root.set("maps.default.world-id", "");
+        root.set("maps.default.min.x", 0);
+        root.set("maps.default.min.y", 60);
+        root.set("maps.default.min.z", 0);
+        root.set("maps.default.max.x", 15);
+        root.set("maps.default.max.y", 70);
+        root.set("maps.default.max.z", 15);
+
+        registry.load(root);
+
+        assertEquals(java.util.List.of("default"), registry.ids());
+    }
+
+    @Test
     void roundTripsMapsActiveIdAndSpawn() {
         WorldMock world = server.addSimpleWorld("arena");
         ArenaStore store = new ArenaStore(plugin, tempDir.toFile());

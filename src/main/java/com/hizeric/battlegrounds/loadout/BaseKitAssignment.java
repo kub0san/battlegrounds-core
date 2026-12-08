@@ -16,7 +16,7 @@ public final class BaseKitAssignment {
     private final String kitId;
     private final ItemStack[] storage;
     private final ItemStack[] armor;
-    private final ItemStack offhand;
+    private ItemStack offhand;
     private final Map<ItemStack, Integer> consumableCounts;
 
     public BaseKitAssignment(String kitId, ItemStack[] storage, ItemStack[] armor,
@@ -56,5 +56,22 @@ public final class BaseKitAssignment {
 
     public BaseKitAssignment copy() {
         return new BaseKitAssignment(kitId, storage, armor, offhand, consumableCounts);
+    }
+
+    /** Syncs one durable template stack from live play (damage/meta) at its fixed slot. */
+    void replaceDurable(int storageSlot, ItemStack stack) {
+        if (storageSlot >= 0 && storageSlot < storage.length) {
+            storage[storageSlot] = stack == null ? null : stack.clone();
+        }
+    }
+
+    void replaceArmorDurable(int armorSlot, ItemStack stack) {
+        if (armorSlot >= 0 && armorSlot < armor.length) {
+            armor[armorSlot] = stack == null ? null : stack.clone();
+        }
+    }
+
+    void replaceOffhandDurable(ItemStack stack) {
+        offhand = stack == null ? null : stack.clone();
     }
 }

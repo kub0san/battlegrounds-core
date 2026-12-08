@@ -242,6 +242,56 @@ class RoundServiceTest {
     }
 
     @Test
+    void deadNonParticipantInsideRefusesRoundStart() {
+        PlayerMock bystander = harness.server.addPlayer();
+        bystander.teleport(new Location(harness.world, 3, 65, 3));
+        bystander.setHealth(0);
+
+        assertFalse(harness.service.startRound());
+        assertEquals(RoundState.IDLE, harness.service.round().state());
+    }
+
+    @Test
+    void nonParticipantRespawningInsideIsEvacuated() {
+        assertTrue(harness.service.join(harness.player));
+        PlayerMock bystander = harness.server.addPlayer();
+        bystander.setOp(true); // admin-exempt teleport into the footprint
+        bystander.teleport(new Location(harness.world, 3, 65, 3));
+        bystander.setOp(false);
+
+        harness.service.onPostRespawn(bystander);
+
+        assertEquals("hub", bystander.getWorld().getName());
+    }
+
+    @Test
+    void leaveEvacuatesEvenWhenTheHubIsMisconfiguredInside() {
+        harness.settings.set(harness.settings.get()
+                .withHub(new Location(harness.world, 5, 65, 5)));
+        assertTrue(harness.service.join(harness.player));
+
+        harness.service.leave(harness.player);
+
+        org.junit.jupiter.api.Assertions.assertFalse(
+                harness.service.activeRegion().containsHorizontal(harness.player.getLocation()));
+    }
+
+    @Test
+    void redirectedDeployTeleportIsRefused() {
+        harness.server.getPluginManager().registerEvents(new Listener() {
+            @EventHandler
+            public void onTeleport(PlayerTeleportEvent event) {
+                if (event.getTo() != null && "arena".equals(event.getTo().getWorld().getName())) {
+                    event.setTo(new Location(harness.hubWorld, 0, 64, 0));
+                }
+            }
+        }, harness.plugin);
+
+        assertFalse(harness.service.join(harness.player));
+        assertFalse(harness.service.round().isParticipant(harness.player.getUniqueId()));
+    }
+
+    @Test
     void adminInsideTheArenaIsNotEvacuatedOnStart() {
         PlayerMock admin = harness.server.addPlayer();
         admin.setOp(true);
@@ -455,6 +505,90 @@ class RoundServiceTest {
     }
 
     @Test
+    void participantCannotPickUpConsumablesOrArrows() {
+        harness.service.join(harness.player);
+        org.bukkit.entity.Item beef = harness.world.dropItem(new Location(harness.world, 5, 65, 5),
+                new ItemStack(Material.COOKED_BEEF, 1));
+        var pickup = new org.bukkit.event.entity.EntityPickupItemEvent(harness.player, beef, 1);
+        harness.server.getPluginManager().callEvent(pickup);
+        assertTrue(pickup.isCancelled());
+
+        org.bukkit.entity.Arrow arrow = harness.world.spawn(new Location(harness.world, 5, 65, 5),
+                org.bukkit.entity.Arrow.class);
+        org.bukkit.entity.Item arrowItem = harness.world.dropItem(new Location(harness.world, 5, 65, 5),
+                new ItemStack(Material.ARROW, 1));
+        var arrowPickup = new org.bukkit.event.player.PlayerPickupArrowEvent(
+                harness.player, arrowItem, arrow);
+        harness.server.getPluginManager().callEvent(arrowPickup);
+        assertTrue(arrowPickup.isCancelled());
+    }
+
+    @Test
+    void participantCannotManipulateArenaFurniture() {
+        harness.service.join(harness.player);
+        var frame = harness.world.spawn(new Location(harness.world, 4, 62, 4),
+                org.bukkit.entity.ItemFrame.class);
+        var interact = new org.bukkit.event.player.PlayerInteractEntityEvent(harness.player, frame);
+        harness.server.getPluginManager().callEvent(interact);
+        assertTrue(harness.service.activeRegion().contains(frame.getLocation()),
+                () -> "frame location: " + frame.getLocation());
+        assertTrue(interact.isCancelled());
+
+        var stand = harness.world.spawn(new Location(harness.world, 4, 62, 4),
+                org.bukkit.entity.ArmorStand.class);
+        var damage = new org.bukkit.event.entity.EntityDamageByEntityEvent(harness.player, stand,
+                org.bukkit.event.entity.EntityDamageEvent.DamageCause.ENTITY_ATTACK, 1.0);
+        harness.server.getPluginManager().callEvent(damage);
+        assertTrue(damage.isCancelled());
+    }
+
+    @Test
+    void participantCannotUseFlowerPotInArena() {
+        harness.service.join(harness.player);
+        org.bukkit.block.Block pot = harness.world.getBlockAt(4, 62, 4);
+        pot.setType(Material.FLOWER_POT);
+        var event = new org.bukkit.event.player.PlayerInteractEvent(harness.player,
+                org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK,
+                new ItemStack(Material.DIAMOND), pot, org.bukkit.block.BlockFace.UP);
+        harness.server.getPluginManager().callEvent(event);
+        assertTrue(event.isCancelled());
+    }
+
+    @Test
+    void nonParticipantArrowCannotDamageParticipant() {
+        harness.service.join(harness.player);
+        PlayerMock outsider = harness.server.addPlayer();
+        org.bukkit.entity.Arrow arrow = harness.world.spawn(new Location(harness.world, 5, 65, 5),
+                org.bukkit.entity.Arrow.class);
+        arrow.setShooter(outsider);
+        org.junit.jupiter.api.Assertions.assertSame(outsider, arrow.getShooter());
+
+        var event = new org.bukkit.event.entity.EntityDamageByEntityEvent(arrow, harness.player,
+                org.bukkit.event.entity.EntityDamageEvent.DamageCause.PROJECTILE, 1.0);
+        harness.server.getPluginManager().callEvent(event);
+
+        assertTrue(event.isCancelled());
+    }
+
+    @Test
+    void participantCannotDamageOutsiderButParticipantsCanFight() {
+        harness.service.join(harness.player);
+        PlayerMock second = harness.server.addPlayer();
+        assertTrue(harness.service.join(second));
+        PlayerMock outsider = harness.server.addPlayer();
+
+        var cross = new org.bukkit.event.entity.EntityDamageByEntityEvent(harness.player, outsider,
+                org.bukkit.event.entity.EntityDamageEvent.DamageCause.ENTITY_ATTACK, 1.0);
+        harness.server.getPluginManager().callEvent(cross);
+        assertTrue(cross.isCancelled());
+
+        var friendly = new org.bukkit.event.entity.EntityDamageByEntityEvent(harness.player, second,
+                org.bukkit.event.entity.EntityDamageEvent.DamageCause.ENTITY_ATTACK, 1.0);
+        harness.server.getPluginManager().callEvent(friendly);
+        assertFalse(friendly.isCancelled());
+    }
+
+    @Test
     void participantCannotOpenAContainerInsideTheArena() {
         harness.service.join(harness.player);
         // MockBukkit's chest inventory does not report its block location; a real container
@@ -548,6 +682,35 @@ class RoundServiceTest {
         harness.server.getPluginManager().callEvent(event);
 
         assertFalse(event.isCancelled());
+    }
+
+    @Test
+    void throwingRoundStartCallbackAbortsStartAndJoin() {
+        GameMode throwingStart = new GameMode() {
+            @Override
+            public String id() {
+                return "throwing-start";
+            }
+
+            @Override
+            public void onRoundStart(Round round) {
+                throw new IllegalStateException("mode boom");
+            }
+        };
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection,
+                throwingStart, new RestoreProgress());
+
+        // Admin start: rolled back to IDLE, no restore begun.
+        assertFalse(service.startRound());
+        assertEquals(RoundState.IDLE, service.round().state());
+        assertEquals(0, harness.restore.beginCount());
+
+        // First join: rolled back out of the roster; the aborted round is ended and reconciled.
+        assertFalse(service.join(harness.player));
+        assertFalse(service.round().isParticipant(harness.player.getUniqueId()));
+        assertEquals(RoundState.RESTORING, service.round().state());
+        assertEquals(1, harness.restore.beginCount());
     }
 
     @Test

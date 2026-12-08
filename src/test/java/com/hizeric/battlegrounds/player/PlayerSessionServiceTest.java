@@ -251,6 +251,19 @@ class PlayerSessionServiceTest {
     }
 
     @Test
+    void corruptSnapshotOutcomeIsBlockedUnreadableNotNoSnapshot() throws Exception {
+        PlayerMock player = server.addPlayer();
+        Path file = tempDir.resolve(player.getUniqueId() + ".yml");
+        Files.writeString(file, "storage: not-a-valid-snapshot\n");
+
+        PlayerSessionService reloaded = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+
+        assertEquals(PlayerSessionService.RestoreOutcome.BLOCKED_UNREADABLE,
+                reloaded.restoreOutcome(player));
+        assertTrue(reloaded.hasPending(player));
+    }
+
+    @Test
     void corruptSnapshotBlocksRecaptureAndIsRetained() throws Exception {
         PlayerMock player = server.addPlayer();
         Path file = tempDir.resolve(player.getUniqueId() + ".yml");

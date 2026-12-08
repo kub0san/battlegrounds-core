@@ -67,7 +67,24 @@ public final class LoadoutService {
     }
 
     public boolean isConsumable(Material material) {
-        return material != null && settings.get().consumables().contains(material);
+        return isCountedMaterial(settings.get().consumables(), material);
+    }
+
+    /**
+     * Materials tracked as authoritative counts rather than durable templates: the configured
+     * consumables, plus every placeable block item. Placing a block must consume ownership —
+     * as a durable template it would be re-issued by every rebuild.
+     */
+    public static boolean isCountedMaterial(java.util.Set<Material> configuredConsumables,
+                                             Material material) {
+        if (material == null) return false;
+        if (configuredConsumables != null && configuredConsumables.contains(material)) return true;
+        return material.isBlock();
+    }
+
+    public void markUndeployed(UUID player) {
+        RoundPlayerState state = player == null ? null : states.get(player);
+        if (state != null) state.markUndeployed();
     }
 
     /** Amount-1 signature key for similar-stack grouping. */
@@ -408,6 +425,100 @@ public final class LoadoutService {
     }
 
     /**
+     * Syncs durable templates from the live round inventory before a rebuild, so mutable item
+     * state (durability damage, meta) survives purchases/editor closes/respawns instead of
+     * being reset to pristine templates. Only called for already-deployed states, where the
+     * live inventory is round gear — never on first join, where it is the player's originals.
+     * Templates whose item is missing from the live inventory keep their pristine stack.
+     */
+    private void harvestDurableState(Player player, RoundPlayerState state) {
+        List<ItemStack> live = new ArrayList<>();
+        PlayerInventory inventory = player.getInventory();
+        for (ItemStack stack : inventory.getStorageContents()) addLiveStack(live, stack);
+        for (ItemStack stack : inventory.getArmorContents()) addLiveStack(live, stack);
+        addLiveStack(live, inventory.getItemInOffHand());
+        try {
+            addLiveStack(live, player.getItemOnCursor());
+        } catch (RuntimeException ignored) {
+            // no cursor on this player double
+        }
+
+        BaseKitAssignment base = state.baseKit();
+        ItemStack[] baseStorage = base.storage();
+        for (int i = 0; i < baseStorage.length; i++) {
+            if (baseStorage[i] != null) {
+                ItemStack found = takeLiveMatch(live, baseStorage[i]);
+                if (found != null) base.replaceDurable(i, found);
+            }
+        }
+        ItemStack[] baseArmor = base.armor();
+        for (int i = 0; i < baseArmor.length; i++) {
+            if (baseArmor[i] != null) {
+                ItemStack found = takeLiveMatch(live, baseArmor[i]);
+                if (found != null) base.replaceArmorDurable(i, found);
+            }
+        }
+        if (base.offhand() != null) {
+            ItemStack found = takeLiveMatch(live, base.offhand());
+            if (found != null) base.replaceOffhandDurable(found);
+        }
+
+        PurchasedEquipment purchased = state.purchased();
+        harvestArray(live, purchased.arrangementStorage());
+        harvestArray(live, purchased.arrangementArmor());
+        if (purchased.arrangementOffhand() != null) {
+            ItemStack found = takeLiveMatch(live, purchased.arrangementOffhand());
+            if (found != null) purchased.arrangementOffhand(found);
+        }
+    }
+
+    private static void harvestArray(List<ItemStack> live, ItemStack[] arrangement) {
+        for (int i = 0; i < arrangement.length; i++) {
+            if (arrangement[i] != null) {
+                ItemStack found = takeLiveMatch(live, arrangement[i]);
+                if (found != null) arrangement[i] = found.clone();
+            }
+        }
+    }
+
+    private static void addLiveStack(List<ItemStack> live, ItemStack stack) {
+        if (stack != null && !stack.getType().isAir()) live.add(stack.clone());
+    }
+
+    /** Removes and returns the first live stack matching the template, ignoring damage. */
+    private static ItemStack takeLiveMatch(List<ItemStack> live, ItemStack template) {
+        for (int i = 0; i < live.size(); i++) {
+            ItemStack candidate = live.get(i);
+            if (candidate.getType() == template.getType()
+                    && similarIgnoringDamage(candidate, template)) {
+                live.remove(i);
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static boolean similarIgnoringDamage(ItemStack a, ItemStack b) {
+        ItemStack first = a.clone();
+        ItemStack second = b.clone();
+        stripDamage(first);
+        stripDamage(second);
+        return first.isSimilar(second);
+    }
+
+    private static void stripDamage(ItemStack stack) {
+        try {
+            org.bukkit.inventory.meta.ItemMeta meta = stack.getItemMeta();
+            if (meta instanceof org.bukkit.inventory.meta.Damageable damageable) {
+                damageable.setDamage(0);
+                stack.setItemMeta(meta);
+            }
+        } catch (RuntimeException ignored) {
+            // meta unavailable on this stack double; similarity falls back to raw comparison
+        }
+    }
+
+    /**
      * Overwrites the player's live inventory with the composed authoritative state. The
      * composition is validated before anything is touched: on overflow the live inventory
      * (including the cursor) is left exactly as it was and false is returned.
@@ -416,6 +527,7 @@ public final class LoadoutService {
         if (player == null) return false;
         RoundPlayerState state = states.get(player.getUniqueId());
         if (state == null) return false;
+        if (state.isDeployed()) harvestDurableState(player, state);
         Composed composed = compose(state);
         if (composed.overflow()) return false;
         // The composed state has no cursor slot: anything held on the cursor is not part of
@@ -429,6 +541,7 @@ public final class LoadoutService {
         inventory.setStorageContents(cloneArray(composed.storage(), KitDefinition.STORAGE_SIZE));
         inventory.setArmorContents(cloneArray(composed.armor(), KitDefinition.ARMOR_SIZE));
         inventory.setItemInOffHand(composed.offhand() == null ? null : composed.offhand().clone());
+        state.markDeployed();
         return true;
     }
 

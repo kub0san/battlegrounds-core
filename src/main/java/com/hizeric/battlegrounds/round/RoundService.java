@@ -242,10 +242,12 @@ public final class RoundService {
         RoundResult result = round.end(reason);
         if (result == null) return;
         // A pending respawn screen must not send anyone back into the arena being restored:
-        // retarget every recorded respawn to the hub (consumed once).
-        Location hub = hub();
-        if (hub == null) respawnTargets.clear();
-        else respawnTargets.replaceAll((uuid, location) -> hub);
+        // retarget every recorded respawn to a verified out-of-footprint hub (consumed once).
+        ArenaRegion region = arenaStore.region();
+        Location hubLocation = region == null ? hub()
+                : ArenaEvacuation.safeDestination(region, hub(), region.world());
+        if (hubLocation == null) respawnTargets.clear();
+        else respawnTargets.replaceAll((uuid, location) -> hubLocation);
         // A mode callback must never wedge the round in RESTORING: isolate it, then restore.
         modeCallback("onRoundEnd", () -> mode.onRoundEnd(result));
         announce("<yellow>Round " + result.roundNumber() + " ended.");
@@ -280,7 +282,11 @@ public final class RoundService {
         if (!evacuateNonParticipants(null)) return false;
         if (!round.start(settings.get().roundDurationSeconds())) return false;
         warned = false;
-        modeCallback("onRoundStart", () -> mode.onRoundStart(round));
+        if (!modeCallback("onRoundStart", () -> mode.onRoundStart(round))) {
+            // Nobody joined yet: roll the transition back instead of running an orphaned round.
+            round.abortStart();
+            return false;
+        }
         return true;
     }
 
@@ -296,10 +302,17 @@ public final class RoundService {
             if (online.getUniqueId().equals(except)) continue;
             if (round.isParticipant(online.getUniqueId())) continue;
             if (online.hasPermission("battlegrounds.admin")) continue;
-            if (online.isDead()) continue;
             if (!region.containsHorizontal(online.getLocation())) continue;
+            if (online.isDead()) {
+                // Teleporting a dead player is meaningless, and their respawn could land back
+                // inside: refuse to start rather than evacuate on a guess.
+                plugin.getLogger().warning("Cannot start the round: " + online.getUniqueId()
+                        + " is dead inside the arena. Move or respawn them outside first.");
+                return false;
+            }
             Location destination = ArenaEvacuation.safeDestination(region, hub(), online.getWorld());
-            if (destination == null || !online.teleport(destination)) {
+            if (destination == null || !online.teleport(destination)
+                    || region.containsHorizontal(online.getLocation())) {
                 plugin.getLogger().warning("Could not evacuate " + online.getUniqueId()
                         + " from the arena before round start");
                 return false;
@@ -359,6 +372,13 @@ public final class RoundService {
             message(player, "<red>Could not teleport you into the arena.");
             return false;
         }
+        // Another plugin may have redirected the teleport: only admit a player who actually
+        // ended up inside the footprint.
+        ArenaRegion deployRegion = arenaStore.region();
+        if (deployRegion != null && !deployRegion.contains(player.getLocation())) {
+            message(player, "<red>Deployment did not reach the arena; you were not admitted.");
+            return false;
+        }
         boolean started = round.state() == RoundState.IDLE;
         if (started && !evacuateNonParticipants(uuid)) {
             Location hub = hub();
@@ -373,30 +393,44 @@ public final class RoundService {
         }
         if (started) {
             warned = false;
-            modeCallback("onRoundStart", () -> mode.onRoundStart(round));
+            if (!modeCallback("onRoundStart", () -> mode.onRoundStart(round))) {
+                rollbackJoin(player, uuid, started);
+                return false;
+            }
         }
         if (!modeCallback("onJoin", () -> mode.onJoin(round, player))) {
-            // Never leave a player admitted without a valid FFA state (partial kit, open session).
-            if (round.leave(uuid)) {
-                modeCallback("onQuit", () -> mode.onQuit(round, player));
-            }
-            Location hub = hub();
-            if (hub != null) player.teleport(hub);
-            message(player, "<red>Your loadout could not be prepared; you were returned to the hub.");
-            // A round started only for this failed join has no roster left: end it so the arena
-            // is reconciled instead of staying occupied by an empty round.
-            if (started && round.participants().isEmpty()) endRound(EndReason.MODE);
+            rollbackJoin(player, uuid, started);
             return false;
         }
         return true;
+    }
+
+    /** Undoes a join whose mode callback failed: roster, session restore, hub, round end. */
+    private void rollbackJoin(Player player, UUID uuid, boolean started) {
+        if (round.leave(uuid)) {
+            modeCallback("onQuit", () -> mode.onQuit(round, player));
+        }
+        Location hub = hub();
+        if (hub != null) player.teleport(hub);
+        message(player, "<red>Your loadout could not be prepared; you were returned to the hub.");
+        // A round started only for this failed join has no roster left: end it so the arena
+        // is reconciled instead of staying occupied by an empty round.
+        if (started && round.participants().isEmpty()) endRound(EndReason.MODE);
     }
 
     public void leave(Player player) {
         if (player == null) return;
         if (round.leave(player.getUniqueId())) modeCallback("onQuit", () -> mode.onQuit(round, player));
         respawnTargets.remove(player.getUniqueId());
-        Location hub = hub();
-        if (hub != null) player.teleport(hub);
+        Location destination = safeHubLocation(player.getWorld());
+        if (destination != null) player.teleport(destination);
+        // The roster is already updated; if the teleport was redirected back inside, this
+        // player must not sit in the footprint as an unregistered occupant.
+        ArenaRegion region = arenaStore.region();
+        if (!player.isDead() && region != null && region.containsHorizontal(player.getLocation())) {
+            player.kick(MiniMessage.miniMessage().deserialize(
+                    "<red>Could not move you out of the arena safely; please rejoin."));
+        }
     }
 
     public void onQuit(Player player) {
@@ -448,7 +482,34 @@ public final class RoundService {
             onRespawn(player);
         } else {
             modeCallback("onPostRespawn", () -> mode.onPostRespawn(player));
+            evacuateIfInsideRunningArena(player);
         }
+    }
+
+    /**
+     * A non-participant whose respawn lands inside a running arena (bed/spawn inside the
+     * footprint) is moved out; the movement guard cannot see a respawn that starts inside.
+     */
+    private void evacuateIfInsideRunningArena(Player player) {
+        if (round.state() != RoundState.RUNNING) return;
+        if (player.hasPermission("battlegrounds.admin")) return;
+        ArenaRegion region = arenaStore.region();
+        if (region == null || !region.containsHorizontal(player.getLocation())) return;
+        Location destination = ArenaEvacuation.safeDestination(region, hub(), player.getWorld());
+        if (destination == null || !player.teleport(destination)
+                || region.containsHorizontal(player.getLocation())) {
+            player.kick(MiniMessage.miniMessage().deserialize(
+                    "<red>A round is in progress in this arena; please rejoin shortly."));
+        }
+    }
+
+    /** Hub location verified outside the arena footprint, or the raw hub as last resort. */
+    private Location safeHubLocation(World fallbackWorld) {
+        ArenaRegion region = arenaStore.region();
+        Location hub = hub();
+        if (region == null) return hub;
+        Location safe = ArenaEvacuation.safeDestination(region, hub, fallbackWorld);
+        return safe != null ? safe : hub;
     }
 
     /**
@@ -460,7 +521,7 @@ public final class RoundService {
         if (player == null) return null;
         Location target = respawnTargets.remove(player.getUniqueId());
         if (target == null) return null;
-        return round.state() == RoundState.RUNNING ? target : hub();
+        return round.state() == RoundState.RUNNING ? target : safeHubLocation(player.getWorld());
     }
 
     public void onJoin(Player player) {

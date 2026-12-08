@@ -53,6 +53,16 @@ class BgCommandTest {
     }
 
     @Test
+    void hubInsideTheArenaIsRejected() {
+        harness.player.setOp(true);
+        harness.player.teleport(new Location(harness.world, 5, 65, 5));
+
+        command.execute(harness.player, new String[]{"sethub"});
+
+        assertEquals("hub", harness.settings.get().hub().getWorld().getName());
+    }
+
+    @Test
     void pos1AndPos2ThenSetregionPersistsBounds() {
         harness.player.setOp(true);
         harness.player.teleport(new Location(harness.world, 0, 60, 0));

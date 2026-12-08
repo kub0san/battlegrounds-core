@@ -27,8 +27,11 @@ import java.util.function.Supplier;
  */
 public final class MarketService {
 
-    /** Hard cap on a player's total purchased max-health bonus (the vanilla attribute ceiling). */
-    public static final double MAX_CUMULATIVE_HEALTH_BONUS = 1024.0;
+    /**
+     * Hard cap on a player's total purchased max-health bonus: the vanilla attribute ceiling
+     * (1024) minus the base value (20), so the effective attribute can never exceed it either.
+     */
+    public static final double MAX_CUMULATIVE_HEALTH_BONUS = 1004.0;
 
     public enum PurchaseResult {
         SUCCESS,

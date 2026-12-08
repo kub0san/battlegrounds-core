@@ -33,18 +33,18 @@ public final class KitService {
         ItemStack offhand = kit.offhandTemplate();
 
         for (int i = 0; i < storage.length; i++) {
-            if (storage[i] != null && consumables.contains(storage[i].getType())) {
+            if (storage[i] != null && LoadoutService.isCountedMaterial(consumables, storage[i].getType())) {
                 LoadoutService.addConsumable(counts, storage[i], storage[i].getAmount());
                 storage[i] = null;
             }
         }
         for (int i = 0; i < armor.length; i++) {
-            if (armor[i] != null && consumables.contains(armor[i].getType())) {
+            if (armor[i] != null && LoadoutService.isCountedMaterial(consumables, armor[i].getType())) {
                 LoadoutService.addConsumable(counts, armor[i], armor[i].getAmount());
                 armor[i] = null;
             }
         }
-        if (offhand != null && consumables.contains(offhand.getType())) {
+        if (offhand != null && LoadoutService.isCountedMaterial(consumables, offhand.getType())) {
             LoadoutService.addConsumable(counts, offhand, offhand.getAmount());
             offhand = null;
         }

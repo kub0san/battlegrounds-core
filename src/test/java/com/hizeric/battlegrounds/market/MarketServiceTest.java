@@ -112,11 +112,8 @@ class MarketServiceTest {
         assertEquals(1000 - 160, harness.credits.balance(player.getUniqueId()));
     }
 
-    @Test
-    void cumulativeMaxHealthBonusIsCapped() {
+    private void installOffers(java.util.List<MarketOffer> offers) {
         var defaults = com.hizeric.battlegrounds.config.PluginSettings.defaults();
-        var offers = java.util.List.of(MarketOffer.maxHealth("vitality",
-                Material.HEART_OF_THE_SEA, 600.0, "<red>Vitality", java.util.List.of(), 10, 0));
         harness.settings.set(new com.hizeric.battlegrounds.config.PluginSettings(
                 defaults.roundDurationSeconds(), defaults.roundWarningSeconds(),
                 defaults.pauseWhenEmpty(), defaults.protectionEnabled(),
@@ -124,6 +121,12 @@ class MarketServiceTest {
                 defaults.restoreChunksPerTick(), null, defaults.startingCredits(),
                 defaults.creditsPerKill(), defaults.kit(), offers, true,
                 defaults.consumables()));
+    }
+
+    @Test
+    void cumulativeMaxHealthBonusIsCapped() {
+        installOffers(java.util.List.of(MarketOffer.maxHealth("vitality",
+                Material.HEART_OF_THE_SEA, 600.0, "<red>Vitality", java.util.List.of(), 10, 0)));
         harness.credits.award(player.getUniqueId(), 1000);
 
         assertEquals(PurchaseResult.SUCCESS, harness.market.purchase(player, "vitality"));
@@ -131,6 +134,21 @@ class MarketServiceTest {
         assertEquals(PurchaseResult.LIMIT_REACHED, harness.market.purchase(player, "vitality"));
         assertEquals(1, harness.market.upgradeLevel(player.getUniqueId(), "vitality"));
         assertEquals(990, harness.credits.balance(player.getUniqueId()));
+    }
+
+    @Test
+    void blockOfferIsGrantedAsTrackedCountNotDurable() {
+        installOffers(java.util.List.of(MarketOffer.item("stone", Material.STONE, 4,
+                "Stone", java.util.List.of(), 10, 0)));
+        harness.credits.award(player.getUniqueId(), 100);
+
+        assertEquals(PurchaseResult.SUCCESS, harness.market.purchase(player, "stone"));
+
+        // Placing the blocks later consumes the count; they are never re-issued as durables.
+        assertEquals(4, harness.loadouts.consumableCount(player.getUniqueId(), Material.STONE));
+        var state = harness.loadouts.snapshotState(player.getUniqueId()).orElseThrow();
+        org.junit.jupiter.api.Assertions.assertTrue(state.purchased().ownedDurables().stream()
+                .noneMatch(s -> s.getType() == Material.STONE));
     }
 
     @Test

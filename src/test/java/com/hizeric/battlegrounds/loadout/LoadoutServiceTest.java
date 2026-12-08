@@ -111,6 +111,28 @@ class LoadoutServiceTest {
     }
 
     @Test
+    void durableDamageSurvivesRebuilds() {
+        PlayerMock mock = server.addPlayer();
+        loadouts.startPlayer(mock.getUniqueId(), baseWithSwordAndArrows(),
+                PurchasedEquipment.empty());
+        assertTrue(loadouts.applyTo(mock));
+
+        ItemStack sword = mock.getInventory().getItem(0);
+        var meta = sword.getItemMeta();
+        org.junit.jupiter.api.Assertions.assertTrue(
+                meta instanceof org.bukkit.inventory.meta.Damageable, "sword meta carries damage");
+        ((org.bukkit.inventory.meta.Damageable) meta).setDamage(37);
+        sword.setItemMeta(meta);
+
+        // A rebuild (purchase/editor close/respawn) must not quietly repair the sword.
+        assertTrue(loadouts.applyTo(mock));
+
+        ItemStack rebuilt = mock.getInventory().getItem(0);
+        var rebuiltMeta = rebuilt.getItemMeta();
+        assertEquals(37, ((org.bukkit.inventory.meta.Damageable) rebuiltMeta).getDamage());
+    }
+
+    @Test
     void failedCompositionLeavesTheLiveInventoryUntouched() {
         ItemStack[] storage = new ItemStack[36];
         for (int i = 0; i < storage.length; i++) storage[i] = stack(Material.STONE, 64);

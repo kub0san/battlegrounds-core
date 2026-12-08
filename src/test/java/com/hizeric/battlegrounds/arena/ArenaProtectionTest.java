@@ -86,6 +86,50 @@ class ArenaProtectionTest {
     }
 
     @Test
+    void environmentalChangeOnCapturedBlockIsCancelledInNormalMode() {
+        Block captured = world.getBlockAt(1, 61, 1);
+        var grow = new org.bukkit.event.block.BlockGrowEvent(captured, captured.getState());
+        server.getPluginManager().callEvent(grow);
+        assertTrue(grow.isCancelled());
+
+        Block uncaptured = world.getBlockAt(5, 61, 5);
+        var freeGrow = new org.bukkit.event.block.BlockGrowEvent(uncaptured, uncaptured.getState());
+        server.getPluginManager().callEvent(freeGrow);
+        assertFalse(freeGrow.isCancelled());
+    }
+
+    @Test
+    void signEditOnCapturedBlockIsCancelled() {
+        var event = new org.bukkit.event.block.SignChangeEvent(world.getBlockAt(1, 61, 1), player,
+                java.util.List.of(net.kyori.adventure.text.Component.text("hi")));
+        server.getPluginManager().callEvent(event);
+        assertTrue(event.isCancelled());
+    }
+
+    @Test
+    void automatedTransferTouchingTheArenaIsCancelled() {
+        org.bukkit.inventory.InventoryHolder holder = () -> null;
+        var source = new org.mockbukkit.mockbukkit.inventory.InventoryMock(holder, 27,
+                org.bukkit.event.inventory.InventoryType.CHEST) {
+            @Override
+            public org.bukkit.Location getLocation() {
+                return new Location(world, 4, 62, 4);
+            }
+        };
+        var destination = new org.mockbukkit.mockbukkit.inventory.InventoryMock(holder, 27,
+                org.bukkit.event.inventory.InventoryType.CHEST) {
+            @Override
+            public org.bukkit.Location getLocation() {
+                return new Location(world, 100, 62, 100);
+            }
+        };
+        var event = new org.bukkit.event.inventory.InventoryMoveItemEvent(
+                source, new ItemStack(Material.DIRT), destination, true);
+        server.getPluginManager().callEvent(event);
+        assertTrue(event.isCancelled());
+    }
+
+    @Test
     void cancelsBreakingCapturedStructure() {
         BlockBreakEvent event = new BlockBreakEvent(world.getBlockAt(1, 61, 1), player);
         server.getPluginManager().callEvent(event);

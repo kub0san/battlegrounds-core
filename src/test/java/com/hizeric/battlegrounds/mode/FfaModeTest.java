@@ -209,6 +209,9 @@ class FfaModeTest {
         assertFalse(victim.isOnline());
         assertTrue(harness.sessions.hasPending(victim.getUniqueId()));
         assertEquals(RoundState.RESTORING, harness.service.round().state());
+        // Isolation: the other participant was still cleaned up normally.
+        assertTrue(killer.isOnline());
+        org.junit.jupiter.api.Assertions.assertNull(killer.getInventory().getItem(0));
     }
 
     @Test
@@ -219,5 +222,20 @@ class FfaModeTest {
 
         assertFalse(killer.isOnline());
         assertTrue(harness.sessions.hasPending(killer.getUniqueId()));
+    }
+
+    @Test
+    void corruptSnapshotQuarantinesThePlayerOnJoin() throws Exception {
+        Path dir = tempDir.resolve("corrupt-sessions");
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve(victim.getUniqueId() + ".yml"), "storage: corrupt\n");
+        var corruptSessions = new com.hizeric.battlegrounds.player.PlayerSessionService(
+                dir, java.util.logging.Logger.getLogger("test"));
+        var mode = new FfaMode(harness.credits, harness.loadouts, harness.kits, harness.market,
+                corruptSessions, harness.settings::get, java.util.logging.Logger.getLogger("test"));
+
+        mode.onServerJoin(victim);
+
+        assertFalse(victim.isOnline());
     }
 }

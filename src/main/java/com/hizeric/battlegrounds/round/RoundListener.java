@@ -4,17 +4,26 @@ import com.destroystokyo.paper.event.player.PlayerPostRespawnEvent;
 import com.hizeric.battlegrounds.arena.ArenaRegion;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.ItemFrame;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
+import org.bukkit.entity.TNTPrimed;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.hanging.HangingBreakByEntityEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.player.PlayerPickupArrowEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
@@ -148,8 +157,7 @@ public final class RoundListener implements Listener {
     /**
      * Round-owned durable equipment may not leave authoritative ownership: a dropped sword
      * would still be re-given on respawn, duplicating it. Consumables may drop (their counts
-     * only ever decrease). Pickups follow the same split: a picked-up durable would be wiped by
-     * the next rebuild, so it is refused instead.
+     * only ever decrease, and pickups are refused entirely so nothing can be reacquired).
      */
     @EventHandler
     public void onDrop(PlayerDropItemEvent event) {
@@ -163,9 +171,96 @@ public final class RoundListener implements Listener {
     public void onPickup(EntityPickupItemEvent event) {
         if (!(event.getEntity() instanceof Player player)) return;
         if (!rounds.isParticipant(player)) return;
-        if (!loadouts.isConsumable(event.getItem().getItemStack().getType())) {
+        // Min-rule reconciliation cannot tell a just-consumed stack from an identical pickup,
+        // so participants pick up nothing: counts can never be replenished by the world.
+        event.setCancelled(true);
+    }
+
+    @EventHandler
+    public void onPickupArrow(PlayerPickupArrowEvent event) {
+        if (rounds.isParticipant(event.getPlayer())) {
             event.setCancelled(true);
         }
+    }
+
+    /**
+     * Combat participation boundary: during a round, a participant and a non-participant must
+     * not damage each other in either direction (projectiles included, resolved at hit time,
+     * so a shot fired before round end is judged by participation when it lands). Admins are
+     * exempt on both sides. Arena furniture (item frames, armor stands) is also protected.
+     */
+    @EventHandler(ignoreCancelled = true)
+    public void onDamage(EntityDamageByEntityEvent event) {
+        if (rounds.round().state() != RoundState.RUNNING) return;
+        Entity victim = event.getEntity();
+        Player attacker = attackerOf(event.getDamager());
+        if (victim instanceof ItemFrame || victim instanceof ArmorStand) {
+            if (inArena(victim.getLocation()) && !isAdmin(attacker)) {
+                event.setCancelled(true);
+            }
+            return;
+        }
+        if (!(victim instanceof Player victimPlayer)) return;
+        if (attacker == null || attacker.equals(victimPlayer)) return;
+        if (isAdmin(attacker) || isAdmin(victimPlayer)) return;
+        if (rounds.isParticipant(attacker) != rounds.isParticipant(victimPlayer)) {
+            event.setCancelled(true);
+        }
+    }
+
+    private static Player attackerOf(Entity damager) {
+        if (damager instanceof Player player) return player;
+        if (damager instanceof Projectile projectile
+                && projectile.getShooter() instanceof Player player) return player;
+        if (damager instanceof TNTPrimed tnt && tnt.getSource() instanceof Player player) return player;
+        return null;
+    }
+
+    private static boolean isAdmin(Player player) {
+        return player != null && player.hasPermission("battlegrounds.admin");
+    }
+
+    private boolean inArena(Location location) {
+        ArenaRegion region = rounds.activeRegion();
+        return location != null && region != null && region.contains(location);
+    }
+
+    /**
+     * Item frames and armor stands survive the end-of-round sweep as preserved furniture, so
+     * stashing round equipment on them would duplicate it on the next rebuild. Participants
+     * cannot manipulate them inside the arena; flower pots and lecterns get the same rule.
+     */
+    @EventHandler
+    public void onInteractEntity(PlayerInteractEntityEvent event) {
+        Player player = event.getPlayer();
+        if (!rounds.isParticipant(player)) return;
+        Entity target = event.getRightClicked();
+        if ((target instanceof ItemFrame || target instanceof ArmorStand)
+                && inArena(target.getLocation())) {
+            event.setCancelled(true);
+            player.sendMessage(MiniMessage.miniMessage().deserialize(
+                    "<red>You cannot use arena furniture during a round."));
+        }
+    }
+
+    @EventHandler
+    public void onInteractBlock(PlayerInteractEvent event) {
+        if (event.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK
+                || event.getClickedBlock() == null) return;
+        if (!rounds.isParticipant(event.getPlayer())) return;
+        Material type = event.getClickedBlock().getType();
+        if ((type == Material.FLOWER_POT || type == Material.LECTERN)
+                && inArena(event.getClickedBlock().getLocation())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler
+    public void onHangingBreak(HangingBreakByEntityEvent event) {
+        if (rounds.round().state() != RoundState.RUNNING) return;
+        if (!inArena(event.getEntity().getLocation())) return;
+        if (event.getRemover() instanceof Player remover && isAdmin(remover)) return;
+        event.setCancelled(true);
     }
 
     /**

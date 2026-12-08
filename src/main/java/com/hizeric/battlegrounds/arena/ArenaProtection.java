@@ -28,8 +28,10 @@ import org.bukkit.event.block.BlockSpreadEvent;
 import org.bukkit.event.block.EntityBlockFormEvent;
 import org.bukkit.event.block.LeavesDecayEvent;
 import org.bukkit.event.block.SpongeAbsorbEvent;
+import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
@@ -48,7 +50,9 @@ import java.util.function.Supplier;
  * <p>Two independent gates:</p>
  * <ul>
  *   <li><b>Normal protection</b> (config toggle, admin bypass): captured non-air blocks cannot be
- *       broken or exploded; player-placed overrides stay breakable.</li>
+ *       broken or exploded, environmental changes to captured cells and sign edits are cancelled,
+ *       and automated inventory transfers inside the footprint are blocked; player-placed
+ *       overrides stay breakable.</li>
  *   <li><b>Restore freeze</b> (always on, no bypass): while the snapshot is being reconciled and
  *       verified, nothing inside the pinned region may change.</li>
  * </ul>
@@ -182,6 +186,11 @@ public final class ArenaProtection implements Listener {
             event.setCancelled(true);
             return;
         }
+        if (!restoreInProgress && protectionEnabled()
+                && (isProtectedBlock(region, to) || isProtectedBlock(region, from))) {
+            event.setCancelled(true);
+            return;
+        }
         if (!inside(region, to)) return;
         playerPlaced.remove(BlockKey.pack(to.getX(), to.getY(), to.getZ()));
     }
@@ -270,97 +279,163 @@ public final class ArenaProtection implements Listener {
 
     @EventHandler(ignoreCancelled = true)
     public void onPhysics(BlockPhysicsEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onGrow(BlockGrowEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onForm(BlockFormEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onFade(BlockFadeEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onSpread(BlockSpreadEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onLeavesDecay(LeavesDecayEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onIgnite(BlockIgniteEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onEntityChangeBlock(EntityChangeBlockEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onBucketEmpty(PlayerBucketEmptyEvent event) {
-        cancelRestoreMutation(event, event.getBlock(), event.getBlockClicked());
+        cancelMutation(event, event.getBlock(), event.getBlockClicked());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onBucketFill(PlayerBucketFillEvent event) {
-        cancelRestoreMutation(event, event.getBlock(), event.getBlockClicked());
+        cancelMutation(event, event.getBlock(), event.getBlockClicked());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onDispense(BlockDispenseEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onEntityBlockForm(EntityBlockFormEvent event) {
-        cancelRestoreMutation(event, event.getBlock());
+        cancelMutation(event, event.getBlock());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onFertilize(BlockFertilizeEvent event) {
-        cancelRestoreMutation(event, event.getBlock(), event.getBlocks());
+        cancelMutation(event, event.getBlock(), event.getBlocks());
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onSpongeAbsorb(SpongeAbsorbEvent event) {
-        cancelRestoreMutation(event, event.getBlock(), event.getBlocks());
+        cancelMutation(event, event.getBlock(), event.getBlocks());
     }
 
-    private void cancelRestoreMutation(org.bukkit.event.Cancellable event, Block... blocks) {
-        if (!restoreInProgress) return;
+    /**
+     * Sign text is block-entity state outside the snapshot: editing a captured sign would
+     * survive regeneration. Cancel edits on protected signs (admins bypass in normal mode;
+     * the restore freeze has no bypass).
+     */
+    @EventHandler(ignoreCancelled = true)
+    public void onSignChange(SignChangeEvent event) {
         ArenaRegion region = eventRegion();
-        for (Block block : blocks) {
-            if (block != null && inside(region, block)) {
-                event.setCancelled(true);
-                return;
+        Block block = event.getBlock();
+        if (restoreInProgress) {
+            if (inside(region, block)) event.setCancelled(true);
+            return;
+        }
+        if (protectionEnabled() && isProtectedBlock(region, block) && !bypass(event.getPlayer())) {
+            event.setCancelled(true);
+        }
+    }
+
+    /**
+     * Automated transfers (hoppers) move items without any inventory-open event. Their
+     * contents are outside the snapshot, so transfers touching the footprint are cancelled
+     * during rounds and freezes alike.
+     */
+    @EventHandler(ignoreCancelled = true)
+    public void onInventoryMove(InventoryMoveItemEvent event) {
+        if (!restoreInProgress && !protectionEnabled()) return;
+        ArenaRegion region = eventRegion();
+        if (inventoryInside(event.getSource(), region)
+                || inventoryInside(event.getDestination(), region)) {
+            event.setCancelled(true);
+        }
+    }
+
+    private static boolean inventoryInside(org.bukkit.inventory.Inventory inventory,
+                                           ArenaRegion region) {
+        if (inventory == null || region == null) return false;
+        org.bukkit.Location at = inventory.getLocation();
+        return at != null && region.contains(at);
+    }
+
+    /**
+     * Freeze: cancel any mutation touching the pinned footprint. Normal protection: cancel
+     * mutations whose target cell is captured structure (growth, spread, fading, buckets,
+     * entity changes), so the captured arena cannot drift during a round. Player-overridden
+     * cells stay changeable in normal mode.
+     */
+    private void cancelMutation(org.bukkit.event.Cancellable event, Block... blocks) {
+        ArenaRegion region = eventRegion();
+        if (restoreInProgress) {
+            for (Block block : blocks) {
+                if (block != null && inside(region, block)) {
+                    event.setCancelled(true);
+                    return;
+                }
+            }
+        } else if (protectionEnabled()) {
+            for (Block block : blocks) {
+                if (block != null && isProtectedBlock(region, block)) {
+                    event.setCancelled(true);
+                    return;
+                }
             }
         }
     }
 
-    private void cancelRestoreMutation(org.bukkit.event.Cancellable event, Block block,
+    private void cancelMutation(org.bukkit.event.Cancellable event, Block block,
                                        List<BlockState> states) {
-        if (!restoreInProgress) return;
         ArenaRegion region = eventRegion();
-        if (inside(region, block)) {
-            event.setCancelled(true);
-            return;
-        }
-        for (BlockState state : states) {
-            if (inside(region, state.getBlock())) {
+        if (restoreInProgress) {
+            if (inside(region, block)) {
                 event.setCancelled(true);
                 return;
+            }
+            for (BlockState state : states) {
+                if (inside(region, state.getBlock())) {
+                    event.setCancelled(true);
+                    return;
+                }
+            }
+        } else if (protectionEnabled()) {
+            if (isProtectedBlock(region, block)) {
+                event.setCancelled(true);
+                return;
+            }
+            for (BlockState state : states) {
+                if (isProtectedBlock(region, state.getBlock())) {
+                    event.setCancelled(true);
+                    return;
+                }
             }
         }
     }
