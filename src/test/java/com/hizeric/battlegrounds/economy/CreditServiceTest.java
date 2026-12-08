@@ -28,7 +28,8 @@ class CreditServiceTest {
 
     private static PluginSettings settings(int starting) {
         return new PluginSettings(1200, 15, true, true, 5, 256, 4, null,
-                starting, 10, KitDefinition.defaults(), MarketCatalog.defaults());
+                starting, 10, KitDefinition.defaults(), MarketCatalog.defaults(), true,
+                PluginSettings.DEFAULT_CONSUMABLES);
     }
 
     @Test

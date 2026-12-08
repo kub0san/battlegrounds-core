@@ -41,7 +41,7 @@ public final class RoundTestHarness {
     public final ArenaStatus status;
     public final RoundService service;
     public final CreditService credits;
-    public final LoadoutService loadouts = new LoadoutService();
+    public final LoadoutService loadouts;
     public final KitService kits;
     public final MarketService market;
     public final PlayerSessionService sessions;
@@ -72,6 +72,7 @@ public final class RoundTestHarness {
         protection = new ArenaProtection(settings::get, store::region);
         server.getPluginManager().registerEvents(protection, plugin);
         credits = new CreditService(settings::get);
+        loadouts = new LoadoutService(settings::get);
         kits = new KitService(settings::get);
         market = new MarketService(plugin, settings::get, credits, loadouts);
         sessions = new PlayerSessionService(tempDir.resolve("player-snapshots"), Logger.getLogger("test"));

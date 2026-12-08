@@ -1,6 +1,7 @@
 package com.hizeric.battlegrounds.market;
 
-import com.hizeric.battlegrounds.loadout.LoadoutService.Loadout;
+import com.hizeric.battlegrounds.loadout.BaseKitAssignment;
+import com.hizeric.battlegrounds.loadout.PurchasedEquipment;
 import com.hizeric.battlegrounds.market.MarketService.PurchaseResult;
 import com.hizeric.battlegrounds.round.EndReason;
 import com.hizeric.battlegrounds.round.RoundTestHarness;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockbukkit.mockbukkit.entity.PlayerMock;
 
 import java.nio.file.Path;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -37,9 +39,13 @@ class MarketServiceTest {
         harness.close();
     }
 
-    private boolean loadoutHas(Material material) {
-        Loadout loadout = harness.loadouts.snapshot(player.getUniqueId()).orElseThrow();
-        return loadout.allItems().stream().anyMatch(s -> s.getType() == material);
+    private boolean ownsMaterial(Material material) {
+        if (harness.loadouts.consumableCount(player.getUniqueId(), material) > 0) return true;
+        var state = harness.loadouts.snapshotState(player.getUniqueId()).orElseThrow();
+        boolean inBase = java.util.Arrays.stream(state.baseKit().storage())
+                .anyMatch(s -> s != null && s.getType() == material);
+        return inBase || state.purchased().ownedDurables().stream()
+                .anyMatch(s -> s.getType() == material);
     }
 
     @Test
@@ -48,7 +54,8 @@ class MarketServiceTest {
 
         assertEquals(PurchaseResult.SUCCESS, harness.market.purchase(player, "golden_apple"));
         assertEquals(60, harness.credits.balance(player.getUniqueId()));
-        assertTrue(loadoutHas(Material.GOLDEN_APPLE));
+        assertTrue(ownsMaterial(Material.GOLDEN_APPLE));
+        assertEquals(1, harness.loadouts.consumableCount(player.getUniqueId(), Material.GOLDEN_APPLE));
         assertEquals(1, harness.market.purchaseCount(player.getUniqueId(), "golden_apple"));
     }
 
@@ -56,7 +63,7 @@ class MarketServiceTest {
     void insufficientFundsLeavesBalanceAndLoadoutUntouched() {
         assertEquals(PurchaseResult.UNAFFORDABLE, harness.market.purchase(player, "golden_apple"));
         assertEquals(0, harness.credits.balance(player.getUniqueId()));
-        assertTrue(loadoutHas(Material.IRON_SWORD)); // kit intact, nothing granted/removed
+        assertTrue(ownsMaterial(Material.IRON_SWORD)); // base kit intact
     }
 
     @Test
@@ -85,12 +92,15 @@ class MarketServiceTest {
     void noSpaceFailsAtomically() {
         ItemStack[] full = new ItemStack[36];
         for (int i = 0; i < full.length; i++) full[i] = new ItemStack(Material.STONE, 64);
-        harness.loadouts.start(player.getUniqueId(), new Loadout(full, new ItemStack[4], null));
+        harness.loadouts.startPlayer(player.getUniqueId(),
+                new BaseKitAssignment("ffa", full, new ItemStack[4], null, Map.of()),
+                PurchasedEquipment.empty());
         harness.credits.award(player.getUniqueId(), 1000);
 
         assertEquals(PurchaseResult.NO_SPACE, harness.market.purchase(player, "golden_apple"));
         assertEquals(1000, harness.credits.balance(player.getUniqueId()));
         assertEquals(0, harness.market.purchaseCount(player.getUniqueId(), "golden_apple"));
+        assertEquals(0, harness.loadouts.consumableCount(player.getUniqueId(), Material.GOLDEN_APPLE));
     }
 
     @Test
@@ -100,6 +110,25 @@ class MarketServiceTest {
         assertEquals(PurchaseResult.SUCCESS, harness.market.purchase(player, "vitality"));
         assertEquals(2, harness.market.upgradeLevel(player.getUniqueId(), "vitality"));
         assertEquals(1000 - 160, harness.credits.balance(player.getUniqueId()));
+    }
+
+    @Test
+    void removeUpgradesRemovesOnlyBattlegroundsModifiers() {
+        harness.credits.award(player.getUniqueId(), 1000);
+        assertEquals(PurchaseResult.SUCCESS, harness.market.purchase(player, "vitality"));
+
+        var attribute = player.getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH);
+        var foreignKey = new org.bukkit.NamespacedKey(harness.plugin, "foreign_test");
+        attribute.addModifier(new org.bukkit.attribute.AttributeModifier(
+                foreignKey, 2.0, org.bukkit.attribute.AttributeModifier.Operation.ADD_NUMBER));
+        double before = attribute.getValue();
+
+        harness.market.removeUpgrades(player);
+
+        assertEquals(null, attribute.getModifier(
+                new org.bukkit.NamespacedKey(harness.plugin, "ffa_upgrade_vitality")));
+        org.junit.jupiter.api.Assertions.assertNotNull(attribute.getModifier(foreignKey));
+        org.junit.jupiter.api.Assertions.assertTrue(attribute.getValue() < before);
     }
 
     @Test

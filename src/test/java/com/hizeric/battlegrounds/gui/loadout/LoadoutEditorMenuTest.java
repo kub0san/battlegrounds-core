@@ -54,6 +54,29 @@ class LoadoutEditorMenuTest {
     }
 
     @Test
+    void editorShowsPurchasedEquipmentButNotBaseKit() {
+        GuiService gui = new GuiService(harness.plugin, harness.service, harness.credits,
+                harness.loadouts, harness.market);
+        harness.service.join(harness.player);
+        harness.credits.award(harness.player.getUniqueId(), 1000);
+        assertTrue(harness.market.purchase(harness.player, "shield")
+                == com.hizeric.battlegrounds.market.MarketService.PurchaseResult.SUCCESS);
+
+        assertTrue(gui.openLoadout(harness.player));
+
+        var top = harness.player.getOpenInventory().getTopInventory();
+        boolean hasShield = false;
+        boolean hasBaseSword = false;
+        for (org.bukkit.inventory.ItemStack stack : top.getStorageContents()) {
+            if (stack == null) continue;
+            if (stack.getType() == org.bukkit.Material.SHIELD) hasShield = true;
+            if (stack.getType() == org.bukkit.Material.IRON_SWORD) hasBaseSword = true;
+        }
+        assertTrue(hasShield);
+        assertFalse(hasBaseSword);
+    }
+
+    @Test
     void participantOpensMarketInMockBukkit() {
         GuiService gui = new GuiService(harness.plugin, harness.service, harness.credits,
                 harness.loadouts, harness.market);

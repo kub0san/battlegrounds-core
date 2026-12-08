@@ -5,10 +5,14 @@ import com.hizeric.battlegrounds.market.MarketCatalog;
 import com.hizeric.battlegrounds.market.MarketOffer;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.configuration.file.FileConfiguration;
 
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.logging.Logger;
 
 /**
@@ -30,12 +34,28 @@ public record PluginSettings(
         int startingCredits,
         int creditsPerKill,
         KitDefinition kit,
-        List<MarketOffer> marketOffers) {
+        List<MarketOffer> marketOffers,
+        boolean marketEnabled,
+        Set<Material> consumables) {
+
+    /** Materials treated as consumable counts (never arrangement items, never refilled). */
+    public static final Set<Material> DEFAULT_CONSUMABLES = Set.of(
+            Material.ARROW, Material.BREAD, Material.BEEF, Material.COOKED_BEEF,
+            Material.PORKCHOP, Material.COOKED_PORKCHOP, Material.CHICKEN, Material.COOKED_CHICKEN,
+            Material.MUTTON, Material.COOKED_MUTTON, Material.RABBIT, Material.COOKED_RABBIT,
+            Material.COD, Material.COOKED_COD, Material.SALMON, Material.COOKED_SALMON,
+            Material.GOLDEN_APPLE, Material.ENCHANTED_GOLDEN_APPLE, Material.ENDER_PEARL,
+            Material.CHORUS_FRUIT, Material.SNOWBALL, Material.EGG,
+            Material.SPLASH_POTION, Material.LINGERING_POTION,
+            Material.FIREWORK_ROCKET, Material.MILK_BUCKET, Material.HONEY_BOTTLE,
+            Material.OMINOUS_BOTTLE, Material.MUSHROOM_STEW, Material.RABBIT_STEW,
+            Material.BEETROOT_SOUP, Material.SUSPICIOUS_STEW, Material.PUFFERFISH);
 
     public PluginSettings {
         hub = hub == null ? null : hub.clone();
         kit = kit == null ? KitDefinition.defaults() : kit;
         marketOffers = marketOffers == null ? MarketCatalog.defaults() : List.copyOf(marketOffers);
+        consumables = consumables == null ? DEFAULT_CONSUMABLES : Set.copyOf(consumables);
     }
 
     @Override
@@ -46,12 +66,12 @@ public record PluginSettings(
     public PluginSettings withHub(Location hub) {
         return new PluginSettings(roundDurationSeconds, roundWarningSeconds, pauseWhenEmpty,
                 protectionEnabled, restoreMsPerTick, restoreBlocksPerTick, restoreChunksPerTick, hub,
-                startingCredits, creditsPerKill, kit, marketOffers);
+                startingCredits, creditsPerKill, kit, marketOffers, marketEnabled, consumables);
     }
 
     public static PluginSettings defaults() {
         return new PluginSettings(1200, 15, true, true, 5, 256, 4, null,
-                0, 10, KitDefinition.defaults(), MarketCatalog.defaults());
+                0, 10, KitDefinition.defaults(), MarketCatalog.defaults(), true, DEFAULT_CONSUMABLES);
     }
 
     public static PluginSettings from(FileConfiguration config, Logger logger) {
@@ -78,10 +98,25 @@ public record PluginSettings(
         int startingCredits = clamp(config, logger, "ffa.starting-credits", 0, 0, 1_000_000);
         int creditsPerKill = clamp(config, logger, "ffa.credits-per-kill", 10, 0, 10_000);
         KitDefinition kit = KitDefinition.from(config, logger);
-        List<MarketOffer> offers = MarketCatalog.from(config, logger).offers();
+        MarketCatalog catalog = MarketCatalog.from(config, logger);
+        Set<Material> consumables = parseConsumables(config, logger);
 
         return new PluginSettings(duration, warning, pause, protection, ms, blocks, chunks, hub,
-                startingCredits, creditsPerKill, kit, offers);
+                startingCredits, creditsPerKill, kit, catalog.offers(), catalog.enabled(), consumables);
+    }
+
+    private static Set<Material> parseConsumables(FileConfiguration config, Logger logger) {
+        if (!config.isSet("ffa.consumables")) return DEFAULT_CONSUMABLES;
+        Set<Material> result = EnumSet.noneOf(Material.class);
+        for (String name : config.getStringList("ffa.consumables")) {
+            Material material = Material.matchMaterial(name.trim().toUpperCase(Locale.ROOT));
+            if (material == null || !material.isItem()) {
+                logger.warning("config ffa.consumables entry '" + name + "' is not a valid item; skipped");
+                continue;
+            }
+            result.add(material);
+        }
+        return result;
     }
 
     private static int clamp(FileConfiguration config, Logger logger, String path,

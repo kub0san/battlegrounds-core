@@ -120,6 +120,66 @@ class PlayerSessionServiceTest {
     }
 
     @Test
+    void tamperedSnapshotIsBlockedAndRetained() throws Exception {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+        sessions.capture(player);
+
+        Path file = tempDir.resolve(player.getUniqueId() + ".yml");
+        String content = Files.readString(file);
+        Files.writeString(file, content.replaceFirst("storage: \\S+", "storage: AAAA"));
+
+        PlayerSessionService reloaded = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+        assertEquals(CaptureResult.BLOCKED_UNREADABLE, reloaded.capture(player));
+        assertTrue(Files.exists(file));
+    }
+
+    @Test
+    void futureSnapshotVersionIsBlockedAndRetained() throws Exception {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+        sessions.capture(player);
+
+        Path file = tempDir.resolve(player.getUniqueId() + ".yml");
+        String content = Files.readString(file).replaceFirst("version: \\d+", "version: 99");
+        Files.writeString(file, content);
+
+        PlayerSessionService reloaded = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+        assertEquals(CaptureResult.BLOCKED_UNREADABLE, reloaded.capture(player));
+        assertTrue(Files.exists(file));
+    }
+
+    @Test
+    void persistFailureIsReportedAndNothingIsRetained() throws Exception {
+        Path notADirectory = tempDir.resolve("not-a-dir");
+        Files.writeString(notADirectory, "x");
+        PlayerSessionService broken = new PlayerSessionService(notADirectory, Logger.getLogger("test"));
+        PlayerMock player = server.addPlayer();
+
+        assertEquals(CaptureResult.PERSIST_FAILED, broken.capture(player));
+        assertFalse(broken.hasSnapshot(player.getUniqueId()));
+    }
+
+    @Test
+    void noTempFilesRemainAfterCapture() throws Exception {
+        PlayerMock player = server.addPlayer();
+        sessions.capture(player);
+        try (var stream = Files.list(tempDir)) {
+            assertTrue(stream.noneMatch(p -> p.getFileName().toString().endsWith(".tmp")));
+        }
+    }
+
+    @Test
+    void saturationRoundTrips() {
+        PlayerMock player = server.addPlayer();
+        player.setSaturation(3.5f);
+        sessions.capture(player);
+        player.setSaturation(20f);
+        assertTrue(sessions.restore(player));
+        assertEquals(3.5f, player.getSaturation(), 0.001f);
+    }
+
+    @Test
     void restoreAllOnlineRestoresEveryCapturedPlayer() {
         PlayerMock first = server.addPlayer();
         PlayerMock second = server.addPlayer();

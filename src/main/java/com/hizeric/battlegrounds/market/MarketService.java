@@ -3,6 +3,7 @@ package com.hizeric.battlegrounds.market;
 import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.economy.CreditService;
 import com.hizeric.battlegrounds.loadout.LoadoutService;
+import com.hizeric.battlegrounds.loadout.RoundPlayerState;
 import com.hizeric.battlegrounds.round.Round;
 import com.hizeric.battlegrounds.round.RoundState;
 import org.bukkit.NamespacedKey;
@@ -10,7 +11,6 @@ import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.attribute.AttributeModifier;
 import org.bukkit.entity.Player;
-import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.Plugin;
 
 import java.util.HashMap;
@@ -20,12 +20,10 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 /**
- * Purchase validation and execution. The GUI never prices or deducts anything: it calls
- * {@link #purchase(Player, String)} with a stable offer id and renders the result.
- *
- * <p>Atomicity: every check (running round, participation, known offer, purchase limit,
- * balance, loadout capacity) passes before credits are deducted; the grant that follows is
- * pre-validated, and any grant failure refunds the price in full. Main-thread only.</p>
+ * Purchase validation and execution by prepare-and-commit: every check and the complete
+ * proposed state are validated on copies first; only then are balance, purchased equipment
+ * and upgrade levels committed together. There is no deduct-then-refund path. The GUI never
+ * prices or deducts anything. Main-thread only.
  */
 public final class MarketService {
 
@@ -36,8 +34,7 @@ public final class MarketService {
         UNKNOWN_OFFER,
         LIMIT_REACHED,
         UNAFFORDABLE,
-        NO_SPACE,
-        GRANT_FAILED
+        NO_SPACE
     }
 
     private final Plugin plugin;
@@ -45,7 +42,6 @@ public final class MarketService {
     private final CreditService credits;
     private final LoadoutService loadouts;
     private final Map<UUID, Map<String, Integer>> counts = new HashMap<>();
-    private final Map<UUID, Map<String, Integer>> upgradeLevels = new HashMap<>();
 
     private Supplier<Round> roundSupplier = () -> null;
 
@@ -63,12 +59,12 @@ public final class MarketService {
     }
 
     public MarketCatalog catalog() {
-        return new MarketCatalog(settings.get().marketOffers());
+        PluginSettings current = settings.get();
+        return new MarketCatalog(current.marketOffers(), current.marketEnabled());
     }
 
     public void clearRound() {
         counts.clear();
-        upgradeLevels.clear();
     }
 
     public int purchaseCount(UUID player, String offerId) {
@@ -76,7 +72,8 @@ public final class MarketService {
     }
 
     public int upgradeLevel(UUID player, String offerId) {
-        return upgradeLevels.getOrDefault(player, Map.of()).getOrDefault(offerId, 0);
+        RoundPlayerState state = loadouts.state(player).orElse(null);
+        return state == null ? 0 : state.upgrades().getOrDefault(offerId, 0);
     }
 
     public PurchaseResult purchase(Player player, String offerId) {
@@ -91,51 +88,52 @@ public final class MarketService {
         if (offer.maxPurchases() > 0 && purchaseCount(uuid, offer.id()) >= offer.maxPurchases()) {
             return PurchaseResult.LIMIT_REACHED;
         }
-        if (credits.balance(uuid) < offer.price() || !credits.isRegistered(uuid)) {
+        if (!credits.isRegistered(uuid) || credits.balance(uuid) < offer.price()) {
             return PurchaseResult.UNAFFORDABLE;
         }
-        ItemStack grant = offer.kind() == MarketOffer.Kind.ITEM ? offer.grant() : null;
-        if (grant != null && !loadouts.canFit(uuid, grant)) return PurchaseResult.NO_SPACE;
+        RoundPlayerState current = loadouts.state(uuid).orElse(null);
+        if (current == null) return PurchaseResult.NO_SPACE;
 
-        if (!credits.trySpend(uuid, offer.price())) return PurchaseResult.UNAFFORDABLE;
-        try {
-            if (offer.kind() == MarketOffer.Kind.ITEM) {
-                if (!loadouts.add(uuid, grant)) {
-                    refund(uuid, offer.price());
-                    return PurchaseResult.GRANT_FAILED;
-                }
-            } else {
-                upgradeLevels.computeIfAbsent(uuid, k -> new HashMap<>())
-                        .merge(offer.id(), 1, Integer::sum);
-                applyUpgrades(player, catalog);
+        // Prepare on a copy and validate the complete proposed state.
+        RoundPlayerState proposed = current.copy();
+        if (offer.kind() == MarketOffer.Kind.ITEM) {
+            var grant = offer.grant();
+            if (loadouts.isConsumable(grant.getType())) {
+                LoadoutService.addConsumable(proposed.purchased().consumableCounts(),
+                        grant, grant.getAmount());
+            } else if (!LoadoutService.placeDurable(proposed.purchased(), grant)) {
+                return PurchaseResult.NO_SPACE;
             }
-        } catch (RuntimeException exception) {
-            if (offer.kind() == MarketOffer.Kind.MAX_HEALTH) {
-                Map<String, Integer> levels = upgradeLevels.get(uuid);
-                if (levels != null) {
-                    levels.merge(offer.id(), -1, Integer::sum);
-                    if (levels.get(offer.id()) <= 0) levels.remove(offer.id());
-                }
-            }
-            refund(uuid, offer.price());
-            return PurchaseResult.GRANT_FAILED;
+            if (!loadouts.fits(proposed)) return PurchaseResult.NO_SPACE;
+        } else {
+            int level = proposed.upgrades().getOrDefault(offer.id(), 0) + 1;
+            proposed.upgrades().put(offer.id(), level);
         }
+
+        // Commit balance + state together, then reflect into the live player.
+        if (!credits.trySpend(uuid, offer.price())) return PurchaseResult.UNAFFORDABLE;
         counts.computeIfAbsent(uuid, k -> new HashMap<>()).merge(offer.id(), 1, Integer::sum);
+        loadouts.replaceState(uuid, proposed);
+        if (offer.kind() == MarketOffer.Kind.ITEM) {
+            loadouts.applyTo(player);
+        } else {
+            applyUpgrades(player, catalog);
+        }
         return PurchaseResult.SUCCESS;
     }
 
-    /** (Re)applies all purchased max-health upgrades, replacing any stale modifiers. */
+    /** (Re)applies purchased max-health upgrades: remove own keys, re-add current levels. */
     public void applyUpgrades(Player player) {
         if (player != null) applyUpgrades(player, catalog());
     }
 
+    /** Removes only battlegrounds-owned max-health modifiers and clamps health if needed. */
+    public void removeUpgrades(Player player) {
+        if (player != null) removeUpgrades(player, catalog(), true);
+    }
+
     private void applyUpgrades(Player player, MarketCatalog catalog) {
-        AttributeInstance attribute;
-        try {
-            attribute = player.getAttribute(Attribute.MAX_HEALTH);
-        } catch (RuntimeException ignored) {
-            return;
-        }
+        AttributeInstance attribute = maxHealthOf(player);
         if (attribute == null) return;
         UUID uuid = player.getUniqueId();
         for (MarketOffer offer : catalog.offers()) {
@@ -150,12 +148,29 @@ public final class MarketService {
         }
     }
 
+    private void removeUpgrades(Player player, MarketCatalog catalog, boolean clampHealth) {
+        AttributeInstance attribute = maxHealthOf(player);
+        if (attribute == null) return;
+        for (MarketOffer offer : catalog.offers()) {
+            if (offer.kind() == MarketOffer.Kind.MAX_HEALTH) {
+                attribute.removeModifier(upgradeKey(offer.id()));
+            }
+        }
+        if (clampHealth && !player.isDead() && player.getHealth() > attribute.getValue()) {
+            player.setHealth(attribute.getValue());
+        }
+    }
+
+    private AttributeInstance maxHealthOf(Player player) {
+        try {
+            return player.getAttribute(Attribute.MAX_HEALTH);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
     private NamespacedKey upgradeKey(String offerId) {
         String sanitized = offerId.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_.-]", "_");
         return new NamespacedKey(plugin, "ffa_upgrade_" + sanitized);
-    }
-
-    private void refund(UUID player, int price) {
-        if (price > 0) credits.award(player, price);
     }
 }

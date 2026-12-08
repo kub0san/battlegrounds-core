@@ -39,11 +39,11 @@ public final class RoundListener implements Listener {
 
     /**
      * Attributes a death to a player from authoritative server data only: the damage source's
-     * causing entity, a projectile's shooter, or the victim's recorded killer. Anything else
-     * (environment, self, mobs) attributes nobody.
+     * causing entity (for projectiles, the shooter/thrower per Paper's contract), then the
+     * direct entity / projectile shooter. Deliberately no {@code getKiller()} fallback:
+     * delayed environmental deaths after an old hit earn no credit.
      */
     static Player killerOf(PlayerDeathEvent event) {
-        Player victim = event.getEntity();
         try {
             var source = event.getDamageSource();
             if (source != null) {
@@ -53,9 +53,9 @@ public final class RoundListener implements Listener {
                 if (direct != null) return direct;
             }
         } catch (RuntimeException ignored) {
-            // fall through to the recorded killer below
+            // unresolvable source attributes nobody
         }
-        return victim.getKiller();
+        return null;
     }
 
     private static Player playerOf(Entity entity) {

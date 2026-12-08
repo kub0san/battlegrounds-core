@@ -58,6 +58,35 @@ class FfaConfigTest {
     }
 
     @Test
+    void moreThan36OffersDisablesMarketFailClosed() {
+        YamlConfiguration config = new YamlConfiguration();
+        java.util.List<Map<String, Object>> offers = new java.util.ArrayList<>();
+        for (int i = 0; i < 37; i++) {
+            offers.add(Map.of("id", "offer-" + i, "material", "STONE", "price", 1, "amount", 1));
+        }
+        config.set("ffa.market.offers", offers);
+
+        MarketCatalog catalog = MarketCatalog.from(config, Logger.getLogger("test"));
+
+        assertTrue(!catalog.enabled());
+        assertTrue(catalog.find("offer-0").isEmpty());
+    }
+
+    @Test
+    void consumablesDefaultAndParseFromConfig() {
+        PluginSettings defaults = PluginSettings.defaults();
+        assertTrue(defaults.consumables().contains(org.bukkit.Material.ARROW));
+        assertTrue(defaults.consumables().contains(org.bukkit.Material.COOKED_BEEF));
+        assertTrue(!defaults.consumables().contains(org.bukkit.Material.IRON_SWORD));
+
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("ffa.consumables", java.util.List.of("ENDER_PEARL", "NOT_REAL_XYZ"));
+        PluginSettings settings = PluginSettings.from(config, Logger.getLogger("test"));
+        assertEquals(1, settings.consumables().size());
+        assertTrue(settings.consumables().contains(org.bukkit.Material.ENDER_PEARL));
+    }
+
+    @Test
     void invalidOffersAreSkippedNeverFreeOrDuplicated() {
         YamlConfiguration config = new YamlConfiguration();
         config.set("ffa.market.offers", List.of(

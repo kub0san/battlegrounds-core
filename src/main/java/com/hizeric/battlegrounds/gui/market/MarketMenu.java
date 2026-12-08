@@ -36,6 +36,10 @@ public final class MarketMenu {
     }
 
     public void show() {
+        if (!gui.market().catalog().enabled()) {
+            GuiService.message(player, "<red>The market is currently unavailable.");
+            return;
+        }
         long menuToken = gui.register(player);
         List<MarketOffer> offers = gui.market().catalog().offers();
         int shown = Math.min(offers.size(), MAX_OFFERS_SHOWN);
@@ -91,7 +95,6 @@ public final class MarketMenu {
                 GuiService.message(player, "<red>The round is no longer active for you.");
                 player.closeInventory();
             }
-            case GRANT_FAILED -> GuiService.message(player, "<red>Purchase failed; no credits were deducted.");
         }
     }
 }

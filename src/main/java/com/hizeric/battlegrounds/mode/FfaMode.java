@@ -5,10 +5,13 @@ import com.hizeric.battlegrounds.economy.CreditService;
 import com.hizeric.battlegrounds.gui.GuiService;
 import com.hizeric.battlegrounds.kit.KitService;
 import com.hizeric.battlegrounds.loadout.LoadoutService;
+import com.hizeric.battlegrounds.loadout.PurchasedEquipment;
 import com.hizeric.battlegrounds.market.MarketService;
 import com.hizeric.battlegrounds.player.PlayerSessionService;
+import com.hizeric.battlegrounds.player.PlayerSessionService.CaptureResult;
 import com.hizeric.battlegrounds.round.Round;
 import com.hizeric.battlegrounds.round.RoundResult;
+import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
@@ -22,12 +25,14 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 /**
- * Free-for-all: fixed kit, respawn on death, credits per valid kill, market purchases in a
- * round-owned loadout. All economy/loadout state is round-scoped and discarded at round end;
- * players' original inventories are preserved by {@link PlayerSessionService} and restored on
- * every exit path (leave, disconnect, round end, shutdown).
+ * Free-for-all: immutable base kit, respawn on death, credits per valid attributed kill,
+ * purchased equipment + consumable counts in round-owned state, one owned max-health upgrade.
+ * Original player state is recovered before any join (see {@link #canJoin}); battlegrounds-owned
+ * attribute modifiers are removed on every session exit, including offline recovery.
  */
 public final class FfaMode implements GameMode {
+
+    private static final MiniMessage MINI = MiniMessage.miniMessage();
 
     private final CreditService credits;
     private final LoadoutService loadouts;
@@ -65,18 +70,50 @@ public final class FfaMode implements GameMode {
     }
 
     @Override
+    public void onEnable() {
+        // Players already online have no PlayerJoinEvent coming; recover them now.
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (sessions.hasPending(player)) recoverPlayer(player);
+        }
+    }
+
+    @Override
+    public void onServerJoin(Player player) {
+        if (sessions.hasPending(player)) recoverPlayer(player);
+    }
+
+    @Override
+    public boolean canJoin(Player player) {
+        if (player == null) return false;
+        if (sessions.hasPending(player)) {
+            recoverPlayer(player);
+            if (sessions.hasPending(player)) {
+                message(player, "<red>Your previous session could not be fully restored yet; "
+                        + "joining is blocked until it is recovered (see console for details).");
+                return false;
+            }
+        }
+        CaptureResult capture = sessions.capture(player);
+        if (capture == CaptureResult.BLOCKED_UNREADABLE || capture == CaptureResult.PERSIST_FAILED) {
+            message(player, "<red>Your current inventory could not be preserved safely; "
+                    + "joining is blocked until it can be.");
+            return false;
+        }
+        return true;
+    }
+
+    @Override
     public void onRoundStart(Round round) {
         clearRoundState();
     }
 
     @Override
     public void onJoin(Round round, Player player) {
-        // Capture BEFORE granting anything: the original inventory must survive this round.
-        sessions.capture(player);
+        sessions.capture(player); // already captured at the gate; idempotent safety net
         countedDead.remove(player.getUniqueId());
         credits.register(player.getUniqueId());
         if (!loadouts.has(player.getUniqueId())) {
-            loadouts.start(player.getUniqueId(), kits.freshLoadout());
+            loadouts.startPlayer(player.getUniqueId(), kits.freshBaseKit(), PurchasedEquipment.empty());
         }
         loadouts.applyTo(player);
         market.applyUpgrades(player);
@@ -86,6 +123,8 @@ public final class FfaMode implements GameMode {
     @Override
     public void onQuit(Round round, Player player) {
         closeGui(player);
+        loadouts.reconcileConsumables(player);
+        market.removeUpgrades(player);
         sessions.restore(player);
         // Credits/loadout intentionally retained: a mid-round rejoin resumes them.
         // They are discarded only at round end.
@@ -95,6 +134,7 @@ public final class FfaMode implements GameMode {
     public EliminationDecision onElimination(Round round, EliminationContext context) {
         Player victim = context.victim();
         if (victim == null) return EliminationDecision.RESPAWN;
+        loadouts.reconcileConsumables(victim);
         UUID victimId = victim.getUniqueId();
         if (!countedDead.add(victimId)) return EliminationDecision.RESPAWN;
         deaths.merge(victimId, 1, Integer::sum);
@@ -131,9 +171,11 @@ public final class FfaMode implements GameMode {
             Player player = Bukkit.getPlayer(uuid);
             if (player != null) {
                 closeGui(player);
+                market.removeUpgrades(player);
                 sessions.restore(player);
             }
-            // Offline participants keep their preserved snapshot (memory + file) for reconnect.
+            // Offline participants keep their preserved snapshot (memory + file) for reconnect;
+            // recovery removes any stale battlegrounds modifiers before restoring.
         }
         clearRoundState();
     }
@@ -141,6 +183,9 @@ public final class FfaMode implements GameMode {
     @Override
     public void onDisable() {
         if (gui != null) gui.closeAll();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (sessions.hasSnapshot(player.getUniqueId())) market.removeUpgrades(player);
+        }
         sessions.restoreAllOnline();
         clearRoundState();
     }
@@ -151,6 +196,16 @@ public final class FfaMode implements GameMode {
 
     public int deaths(UUID player) {
         return player == null ? 0 : deaths.getOrDefault(player, 0);
+    }
+
+    /** Removes own modifiers, then restores the original state durably. */
+    private boolean recoverPlayer(Player player) {
+        market.removeUpgrades(player);
+        boolean restored = sessions.restore(player);
+        if (restored) {
+            message(player, "<green>Your original inventory was restored.");
+        }
+        return restored;
     }
 
     private void clearRoundState() {
@@ -164,6 +219,10 @@ public final class FfaMode implements GameMode {
 
     private void closeGui(Player player) {
         if (gui != null) gui.close(player);
+    }
+
+    private static void message(Player player, String miniMessage) {
+        player.sendMessage(MINI.deserialize(miniMessage));
     }
 
     private static void healFull(Player player) {

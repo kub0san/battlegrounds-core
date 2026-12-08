@@ -76,6 +76,7 @@ public final class RoundService {
     }
 
     public void enable() {
+        modeCallback("onEnable", mode::onEnable);
         recoverOnEnable();
         if (clockTask == null) {
             clockTask = Bukkit.getScheduler().runTaskTimer(plugin, this::tickClock, 20L, 20L);
@@ -284,6 +285,15 @@ public final class RoundService {
             message(player, "<red>This arena has no deploy spawn.");
             return false;
         }
+        // Pre-join gate (session recovery / capture) runs before any teleport or roster change.
+        boolean allowed;
+        try {
+            allowed = mode.canJoin(player);
+        } catch (RuntimeException exception) {
+            plugin.getLogger().log(Level.SEVERE, "Game mode join gate failed", exception);
+            allowed = false;
+        }
+        if (!allowed) return false;
         // Teleport first: a player must never count as deployed without reaching the arena.
         if (!player.teleport(spawn)) {
             message(player, "<red>Could not teleport you into the arena.");
@@ -355,6 +365,7 @@ public final class RoundService {
 
     public void onJoin(Player player) {
         if (player == null) return;
+        modeCallback("onServerJoin", () -> mode.onServerJoin(player));
         if (round.state() == RoundState.RESTORING) progress.add(player);
         // A player joining mid-restore (or after a failed restore, which stays frozen) may land
         // inside the frozen footprint, for example when the server spawn is in the arena.

@@ -1,154 +1,399 @@
 package com.hizeric.battlegrounds.loadout;
 
+import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.kit.KitDefinition;
+import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
- * Authoritative round-owned loadouts, one per participant. The player's live Bukkit inventory
- * is only a cache of this state: it is overwritten on join, editor close/save and respawn, so
- * death drops, cursor leftovers and world pickups can neither duplicate nor destroy purchases.
- * Everything is discarded at round end. Main-thread only.
+ * Authoritative round-owned loadouts. The live Bukkit inventory is a cache composed from
+ * {@link RoundPlayerState} (base kit → purchased arrangement → consumable counts) and is
+ * overwritten on join, purchase, editor close and respawn. Consumable counts only ever
+ * decrease (min-rule reconciliation against the live inventory), so respawning or opening the
+ * editor can never replenish them. Everything is discarded at round end. Main-thread only.
  */
 public final class LoadoutService {
 
-    /** One player's full equipment arrays (storage 0-35, armor FEET..HEAD, offhand). Deep-cloned. */
-    public record Loadout(ItemStack[] storage, ItemStack[] armor, ItemStack offhand) {
-
-        public Loadout {
-            storage = cloneArray(storage, KitDefinition.STORAGE_SIZE);
-            armor = cloneArray(armor, KitDefinition.ARMOR_SIZE);
-            offhand = offhand == null ? null : offhand.clone();
-        }
-
-        public static Loadout empty() {
-            return new Loadout(new ItemStack[KitDefinition.STORAGE_SIZE],
-                    new ItemStack[KitDefinition.ARMOR_SIZE], null);
-        }
-
-        public Loadout copy() {
-            return new Loadout(storage, armor, offhand);
-        }
-
-        public List<ItemStack> allItems() {
-            List<ItemStack> items = new ArrayList<>();
-            for (ItemStack stack : storage) if (stack != null) items.add(stack);
-            for (ItemStack stack : armor) if (stack != null) items.add(stack);
-            if (offhand != null) items.add(offhand);
-            return items;
-        }
+    /** Result of composing a state into concrete inventory arrays. */
+    public record Composed(ItemStack[] storage, ItemStack[] armor, ItemStack offhand,
+                           boolean overflow) {
     }
 
-    private final Map<UUID, Loadout> loadouts = new HashMap<>();
+    private final Supplier<PluginSettings> settings;
+    private final Map<UUID, RoundPlayerState> states = new HashMap<>();
+
+    public LoadoutService(Supplier<PluginSettings> settings) {
+        this.settings = settings;
+    }
 
     public void clearRound() {
-        loadouts.clear();
+        states.clear();
     }
 
     public boolean has(UUID player) {
-        return player != null && loadouts.containsKey(player);
+        return player != null && states.containsKey(player);
     }
 
-    /** Starts (or replaces) a player's authoritative loadout from a template. */
-    public void start(UUID player, Loadout template) {
-        if (player != null && template != null) loadouts.put(player, template.copy());
+    public void startPlayer(UUID player, BaseKitAssignment baseKit, PurchasedEquipment purchased) {
+        if (player != null && baseKit != null) {
+            states.put(player, new RoundPlayerState(baseKit.copy(),
+                    purchased == null ? PurchasedEquipment.empty() : purchased.copy(), null));
+        }
     }
 
-    /** Deep copy for the loadout editor; mutating it never affects the authoritative state. */
-    public Optional<Loadout> snapshot(UUID player) {
-        Loadout loadout = player == null ? null : loadouts.get(player);
-        return loadout == null ? Optional.empty() : Optional.of(loadout.copy());
+    /** Live mutable state (services mutate through the documented helpers, not by replacement). */
+    public Optional<RoundPlayerState> state(UUID player) {
+        return player == null ? Optional.empty() : Optional.ofNullable(states.get(player));
     }
 
-    /** True when the stack fully fits (merging into similar stacks or empty slots) without changes. */
-    public boolean canFit(UUID player, ItemStack stack) {
-        Loadout loadout = player == null ? null : loadouts.get(player);
-        return loadout != null && stack != null && tryAdd(loadout.copy(), stack.clone());
+    public Optional<RoundPlayerState> snapshotState(UUID player) {
+        RoundPlayerState state = player == null ? null : states.get(player);
+        return state == null ? Optional.empty() : Optional.of(state.copy());
     }
 
-    /** Adds a stack to the authoritative loadout. All-or-nothing: no partial grants. */
-    public boolean add(UUID player, ItemStack stack) {
-        Loadout loadout = player == null ? null : loadouts.get(player);
-        if (loadout == null || stack == null) return false;
-        Loadout working = loadout.copy();
-        if (!tryAdd(working, stack.clone())) return false;
-        loadouts.put(player, working);
-        return true;
+    public void replaceState(UUID player, RoundPlayerState state) {
+        if (player != null && state != null) states.put(player, state.copy());
+    }
+
+    public boolean isConsumable(Material material) {
+        return material != null && settings.get().consumables().contains(material);
+    }
+
+    /** Amount-1 signature key for similar-stack grouping. */
+    public static ItemStack signature(ItemStack stack) {
+        ItemStack key = stack.clone();
+        key.setAmount(1);
+        return key;
+    }
+
+    /** Total authoritative consumable count for a material (base + purchased). */
+    public int consumableCount(UUID player, Material material) {
+        RoundPlayerState state = player == null ? null : states.get(player);
+        if (state == null || material == null) return 0;
+        int total = 0;
+        total += countIn(state.baseKit().consumableCounts(), material);
+        total += countIn(state.purchased().consumableCounts(), material);
+        return total;
+    }
+
+    private static int countIn(Map<ItemStack, Integer> counts, Material material) {
+        int total = 0;
+        for (Map.Entry<ItemStack, Integer> entry : counts.entrySet()) {
+            if (entry.getKey().getType() == material) total += entry.getValue();
+        }
+        return total;
     }
 
     /**
-     * Commits a staged editor result only when it conserves every item: same multiset of
-     * similar stacks (grouped amounts) as the current authoritative loadout. Nothing is
-     * created, destroyed or duplicated by a successful commit.
+     * Min-rule reconciliation: authoritative consumable counts become
+     * {@code min(authoritative, live)} per signature, decrementing the purchased bucket first.
+     * Consumption/dropping/storing can only lower counts; pickups can never raise them.
      */
-    public boolean commitIfConserved(UUID player, Loadout staged) {
-        Loadout current = player == null ? null : loadouts.get(player);
-        if (current == null || staged == null) return false;
-        if (!sameMultiset(current, staged)) return false;
-        loadouts.put(player, staged.copy());
+    public void reconcileConsumables(Player player) {
+        if (player == null) return;
+        RoundPlayerState state = states.get(player.getUniqueId());
+        if (state == null) return;
+        Map<ItemStack, Integer> live = new HashMap<>();
+        PlayerInventory inventory = player.getInventory();
+        for (ItemStack stack : inventory.getStorageContents()) addLive(live, stack);
+        addLive(live, inventory.getItemInOffHand());
+
+        reconcileBucket(state.purchased().consumableCounts(), state.baseKit().consumableCounts(), live);
+        reconcileBucket(state.baseKit().consumableCounts(), Map.of(), live);
+    }
+
+    private static void addLive(Map<ItemStack, Integer> live, ItemStack stack) {
+        if (stack == null || stack.getType().isAir()) return;
+        ItemStack key = signature(stack);
+        live.merge(key, stack.getAmount(), Integer::sum);
+    }
+
+    /**
+     * For each signature in {@code primary} (and {@code secondary} when out of stock there),
+     * cap the count at the live total minus what the other bucket already legitimately holds.
+     * Purchased is reconciled first with the full live total as its cap; base then caps at the
+     * remainder. Simpler equivalent used here: combined cap split purchased-first.
+     */
+    private static void reconcileBucket(Map<ItemStack, Integer> purchased,
+                                        Map<ItemStack, Integer> base,
+                                        Map<ItemStack, Integer> live) {
+        // Union of signatures across both buckets.
+        List<ItemStack> signatures = new ArrayList<>();
+        for (ItemStack key : purchased.keySet()) signatures.add(key);
+        for (ItemStack key : base.keySet()) {
+            boolean seen = signatures.stream().anyMatch(k -> k.isSimilar(key));
+            if (!seen) signatures.add(key);
+        }
+        for (ItemStack sig : signatures) {
+            int authPurchased = valueFor(purchased, sig);
+            int authBase = valueFor(base, sig);
+            int liveTotal = 0;
+            for (Map.Entry<ItemStack, Integer> entry : live.entrySet()) {
+                if (entry.getKey().isSimilar(sig)) liveTotal += entry.getValue();
+            }
+            int allowed = Math.min(authPurchased + authBase, liveTotal);
+            int newPurchased = Math.min(authPurchased, allowed);
+            int newBase = allowed - newPurchased;
+            putCount(purchased, sig, newPurchased);
+            if (!base.isEmpty()) putCount(base, sig, newBase);
+        }
+    }
+
+    private static int valueFor(Map<ItemStack, Integer> counts, ItemStack sig) {
+        for (Map.Entry<ItemStack, Integer> entry : counts.entrySet()) {
+            if (entry.getKey().isSimilar(sig)) return entry.getValue();
+        }
+        return 0;
+    }
+
+    private static void putCount(Map<ItemStack, Integer> counts, ItemStack sig, int value) {
+        counts.entrySet().removeIf(e -> e.getKey().isSimilar(sig));
+        if (value > 0) counts.put(sig.clone(), value);
+    }
+
+    /** Adds to a consumable bucket (used at kit assignment and purchase-prepare time). */
+    public static void addConsumable(Map<ItemStack, Integer> counts, ItemStack template, int amount) {
+        if (template == null || amount <= 0) return;
+        ItemStack key = signature(template);
+        boolean merged = false;
+        for (Map.Entry<ItemStack, Integer> entry : counts.entrySet()) {
+            if (entry.getKey().isSimilar(key)) {
+                entry.setValue(entry.getValue() + amount);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) counts.put(key, amount);
+    }
+
+    /** Places a purchased durable into the arrangement; false when no legal slot is free. */
+    public static boolean placeDurable(PurchasedEquipment purchased, ItemStack stack) {
+        if (purchased == null || stack == null) return false;
+        ItemStack copy = stack.clone();
+        if (isArmorMaterial(copy.getType())) {
+            for (int i = 0; i < purchased.arrangementArmor().length; i++) {
+                if (purchased.arrangementArmor()[i] == null) {
+                    purchased.arrangementArmor()[i] = copy;
+                    return true;
+                }
+            }
+        }
+        for (int i = 0; i < purchased.arrangementStorage().length; i++) {
+            if (purchased.arrangementStorage()[i] == null) {
+                purchased.arrangementStorage()[i] = copy;
+                return true;
+            }
+        }
+        if (purchased.arrangementOffhand() == null) {
+            purchased.arrangementOffhand(copy);
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean isArmorMaterial(Material material) {
+        if (material == null) return false;
+        String name = material.name();
+        return name.endsWith("_HELMET") || name.endsWith("_CHESTPLATE")
+                || name.endsWith("_LEGGINGS") || name.endsWith("_BOOTS")
+                || material == Material.ELYTRA;
+    }
+
+    /**
+     * Commits a staged arrangement (editor Save) only when it conserves exactly the owned
+     * purchased durables and respects slot legality (armor only in armor slots).
+     */
+    public boolean commitArrangement(UUID player, ItemStack[] storage, ItemStack[] armor,
+                                     ItemStack offhand) {
+        RoundPlayerState state = player == null ? null : states.get(player);
+        if (state == null) return false;
+        for (ItemStack stack : armor) {
+            if (stack != null && !isArmorMaterial(stack.getType())) return false;
+        }
+        Map<ItemStack, Integer> proposed = grouped(storage, armor, offhand);
+        Map<ItemStack, Integer> owned = grouped(state.purchased().arrangementStorage(),
+                state.purchased().arrangementArmor(), state.purchased().arrangementOffhand());
+        if (!proposed.equals(owned)) return false;
+        PurchasedEquipment purchased = state.purchased();
+        ItemStack[] newStorage = cloneArray(storage, KitDefinition.STORAGE_SIZE);
+        ItemStack[] newArmor = cloneArray(armor, KitDefinition.ARMOR_SIZE);
+        for (int i = 0; i < newStorage.length; i++) {
+            if (newStorage[i] != null && newStorage[i].getType().isAir()) newStorage[i] = null;
+        }
+        for (int i = 0; i < newArmor.length; i++) {
+            if (newArmor[i] != null && newArmor[i].getType().isAir()) newArmor[i] = null;
+        }
+        replaceArray(purchased.arrangementStorage(), newStorage);
+        replaceArray(purchased.arrangementArmor(), newArmor);
+        purchased.arrangementOffhand(
+                offhand == null || offhand.getType().isAir() ? null : offhand);
         return true;
     }
 
-    /** True when both loadouts hold identical total amounts per similar-stack group. */
-    public static boolean sameMultiset(Loadout a, Loadout b) {
-        if (a == null || b == null) return false;
-        return grouped(a).equals(grouped(b));
+    private static void replaceArray(ItemStack[] target, ItemStack[] source) {
+        for (int i = 0; i < target.length; i++) target[i] = source[i];
     }
 
-    private static Map<ItemStack, Integer> grouped(Loadout loadout) {
+    private static Map<ItemStack, Integer> grouped(ItemStack[] storage, ItemStack[] armor,
+                                                   ItemStack offhand) {
         Map<ItemStack, Integer> totals = new HashMap<>();
-        for (ItemStack stack : loadout.allItems()) {
-            ItemStack key = stack.clone();
-            key.setAmount(1);
-            totals.merge(key, stack.getAmount(), Integer::sum);
+        for (ItemStack stack : storage) if (stack != null && !stack.getType().isAir()) {
+            totals.merge(signature(stack), stack.getAmount(), Integer::sum);
+        }
+        for (ItemStack stack : armor) if (stack != null && !stack.getType().isAir()) {
+            totals.merge(signature(stack), stack.getAmount(), Integer::sum);
+        }
+        if (offhand != null && !offhand.getType().isAir()) {
+            totals.merge(signature(offhand), offhand.getAmount(), Integer::sum);
         }
         return totals;
     }
 
-    /** Overwrites the player's live inventory with the authoritative state (cursor untouched). */
-    public boolean applyTo(Player player) {
-        if (player == null) return false;
-        Loadout loadout = loadouts.get(player.getUniqueId());
-        if (loadout == null) return false;
-        PlayerInventory inventory = player.getInventory();
-        inventory.setStorageContents(cloneArray(loadout.storage(), KitDefinition.STORAGE_SIZE));
-        inventory.setArmorContents(cloneArray(loadout.armor(), KitDefinition.ARMOR_SIZE));
-        inventory.setItemInOffHand(loadout.offhand() == null ? null : loadout.offhand().clone());
+    /** True when the composed inventory fits without overflow. */
+    public boolean fits(RoundPlayerState state) {
+        return state != null && !compose(state).overflow();
+    }
+
+    /** Composes base kit → purchased arrangement → consumable counts into inventory arrays. */
+    public Composed compose(RoundPlayerState state) {
+        ItemStack[] storage = new ItemStack[KitDefinition.STORAGE_SIZE];
+        ItemStack[] armor = new ItemStack[KitDefinition.ARMOR_SIZE];
+        ItemStack[] offhandRef = new ItemStack[1];
+        boolean overflow = false;
+
+        BaseKitAssignment base = state.baseKit();
+        for (int i = 0; i < storage.length; i++) {
+            if (base.storage()[i] != null) storage[i] = base.storage()[i].clone();
+        }
+        for (int i = 0; i < armor.length; i++) {
+            if (base.armor()[i] != null) armor[i] = base.armor()[i].clone();
+        }
+        if (base.offhand() != null) offhandRef[0] = base.offhand().clone();
+
+        PurchasedEquipment purchased = state.purchased();
+        for (int i = 0; i < purchased.arrangementStorage().length; i++) {
+            ItemStack stack = purchased.arrangementStorage()[i];
+            if (stack == null) continue;
+            overflow |= placeComposed(storage, armor, offhandRef, stack.clone(), i, -1);
+        }
+        for (int i = 0; i < purchased.arrangementArmor().length; i++) {
+            ItemStack stack = purchased.arrangementArmor()[i];
+            if (stack == null) continue;
+            overflow |= placeComposed(storage, armor, offhandRef, stack.clone(), -1, i);
+        }
+        if (purchased.arrangementOffhand() != null) {
+            overflow |= placeComposed(storage, armor, offhandRef,
+                    purchased.arrangementOffhand().clone(), -1, -2);
+        }
+        overflow |= placeConsumables(storage, state);
+        return new Composed(storage, armor, offhandRef[0], overflow);
+    }
+
+    private static boolean placeComposed(ItemStack[] storage, ItemStack[] armor,
+                                         ItemStack[] offhandRef, ItemStack stack,
+                                         int preferredStorage, int preferredArmor) {
+        if (preferredStorage >= 0 && storage[preferredStorage] == null) {
+            storage[preferredStorage] = stack;
+            return false;
+        }
+        if (preferredArmor >= 0 && armor[preferredArmor] == null) {
+            armor[preferredArmor] = stack;
+            return false;
+        }
+        if (preferredArmor == -2 && offhandRef[0] == null) {
+            offhandRef[0] = stack;
+            return false;
+        }
+        for (int i = 0; i < armor.length; i++) {
+            if (armor[i] == null && isArmorMaterial(stack.getType())) {
+                armor[i] = stack;
+                return false;
+            }
+        }
+        for (int i = 0; i < storage.length; i++) {
+            if (storage[i] == null) {
+                storage[i] = stack;
+                return false;
+            }
+        }
+        if (offhandRef[0] == null) {
+            offhandRef[0] = stack;
+            return false;
+        }
         return true;
     }
 
-    private static boolean tryAdd(Loadout working, ItemStack stack) {
-        int remaining = stack.getAmount();
-        if (remaining <= 0) return false;
-        ItemStack[] storage = working.storage();
-        // Merge into similar stacks first.
-        for (int i = 0; i < storage.length && remaining > 0; i++) {
-            ItemStack current = storage[i];
-            if (current == null || !current.isSimilar(stack)) continue;
-            int room = current.getMaxStackSize() - current.getAmount();
-            if (room <= 0) continue;
-            int moved = Math.min(room, remaining);
-            current.setAmount(current.getAmount() + moved);
-            remaining -= moved;
+    private static boolean placeConsumables(ItemStack[] storage, RoundPlayerState state) {
+        Map<ItemStack, Integer> combined = new HashMap<>();
+        state.baseKit().consumableCounts().forEach((k, v) ->
+                addConsumable(combined, k, v));
+        state.purchased().consumableCounts().forEach((k, v) ->
+                addConsumable(combined, k, v));
+        List<ItemStack> signatures = new ArrayList<>(combined.keySet());
+        signatures.sort(Comparator.comparing(s -> s.getType().name()));
+        boolean overflow = false;
+        for (ItemStack sig : signatures) {
+            int remaining = combined.get(sig);
+            while (remaining > 0) {
+                int placed = 0;
+                // Merge into a similar stack with room first.
+                for (int i = 0; i < storage.length && remaining > 0; i++) {
+                    ItemStack current = storage[i];
+                    if (current != null && current.isSimilar(sig)) {
+                        int room = current.getMaxStackSize() - current.getAmount();
+                        if (room > 0) {
+                            int moved = Math.min(room, remaining);
+                            current.setAmount(current.getAmount() + moved);
+                            remaining -= moved;
+                            placed += moved;
+                        }
+                    }
+                }
+                if (remaining == 0) break;
+                boolean placedNew = false;
+                for (int i = 0; i < storage.length; i++) {
+                    if (storage[i] == null) {
+                        int moved = Math.min(sig.getMaxStackSize(), remaining);
+                        ItemStack stack = sig.clone();
+                        stack.setAmount(moved);
+                        storage[i] = stack;
+                        remaining -= moved;
+                        placedNew = true;
+                        break;
+                    }
+                }
+                if (!placedNew && placed == 0) {
+                    overflow = true;
+                    break;
+                }
+            }
+            if (overflow) break;
         }
-        // Then empty slots, splitting across stacks of max size when needed.
-        for (int i = 0; i < storage.length && remaining > 0; i++) {
-            if (storage[i] != null) continue;
-            int moved = Math.min(stack.getMaxStackSize(), remaining);
-            ItemStack placed = stack.clone();
-            placed.setAmount(moved);
-            storage[i] = placed;
-            remaining -= moved;
-        }
-        return remaining == 0;
+        return overflow;
+    }
+
+    /** Overwrites the player's live inventory with the composed authoritative state. */
+    public boolean applyTo(Player player) {
+        if (player == null) return false;
+        RoundPlayerState state = states.get(player.getUniqueId());
+        if (state == null) return false;
+        Composed composed = compose(state);
+        PlayerInventory inventory = player.getInventory();
+        inventory.setStorageContents(cloneArray(composed.storage(), KitDefinition.STORAGE_SIZE));
+        inventory.setArmorContents(cloneArray(composed.armor(), KitDefinition.ARMOR_SIZE));
+        inventory.setItemInOffHand(composed.offhand() == null ? null : composed.offhand().clone());
+        return !composed.overflow();
     }
 
     static ItemStack[] cloneArray(ItemStack[] source, int size) {

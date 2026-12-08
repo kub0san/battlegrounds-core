@@ -9,24 +9,29 @@ import com.hizeric.battlegrounds.gui.GuiService;
 import com.hizeric.battlegrounds.gui.common.GuiItems;
 import com.hizeric.battlegrounds.gui.common.GuiProtection;
 import com.hizeric.battlegrounds.kit.KitDefinition;
-import com.hizeric.battlegrounds.loadout.LoadoutService.Loadout;
+import com.hizeric.battlegrounds.loadout.LoadoutService;
+import com.hizeric.battlegrounds.loadout.PurchasedEquipment;
+import com.hizeric.battlegrounds.loadout.RoundPlayerState;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
- * Staged loadout editor. Opening copies the authoritative loadout into the screen; the
- * authoritative state does not change while editing. Save commits only a staged result that
- * conserves every item (see {@code LoadoutService.commitIfConserved}); closing without saving
- * discards. Either way the close handler reapplies the authoritative loadout and clears the
- * cursor, so staged items can never leak into the player's real inventory.
+ * Staged editor for *purchased durable equipment only*. The immutable base kit is never shown
+ * here, and consumables appear only as read-only counts — so saving, discarding or closing can
+ * never move base-kit items or replenish consumables. Save commits only a staged arrangement
+ * that conserves exactly the owned purchased durables (legal slots enforced); close without
+ * saving discards and reapplies the authoritative composition.
  *
- * <p>Layout (6 rows): rows 0-3 storage 0-35; row 4 armor (FEET..HEAD at x=1..4) and offhand
- * (x=6); row 5 footer Save (x=2) / Discard (x=6).</p>
+ * <p>Layout (6 rows): rows 0-3 purchased storage arrangement; row 4 purchased armor (x=1..4)
+ * and offhand (x=6); row 5 footer Save (x=2), consumable counts (x=4), Discard (x=6).</p>
  */
 public final class LoadoutEditorMenu {
 
@@ -48,38 +53,41 @@ public final class LoadoutEditorMenu {
     }
 
     public void show() {
-        Optional<Loadout> snapshot = gui.loadouts().snapshot(player.getUniqueId());
+        gui.loadouts().reconcileConsumables(player);
+        Optional<RoundPlayerState> snapshot = gui.loadouts().snapshotState(player.getUniqueId());
         if (snapshot.isEmpty()) {
             GuiService.message(player, "<red>You have no round loadout right now.");
             return;
         }
         long menuToken = gui.register(player);
-        Loadout staged = snapshot.get();
+        PurchasedEquipment purchased = snapshot.get().purchased();
 
         chest = new ChestGui(ROWS, ComponentHolder.of(
                 MiniMessage.miniMessage().deserialize("<dark_aqua>Loadout Editor")), gui.plugin());
         StaticPane pane = new StaticPane(9, ROWS);
 
-        ItemStack[] storage = staged.storage();
+        ItemStack[] storage = purchased.arrangementStorage();
         for (int slot = 0; slot < KitDefinition.STORAGE_SIZE; slot++) {
             if (storage[slot] != null) {
                 pane.addItem(new GuiItem(storage[slot].clone(), gui.plugin()), slot % 9, slot / 9);
             }
         }
-        ItemStack[] armor = staged.armor();
+        ItemStack[] armor = purchased.arrangementArmor();
         for (int i = 0; i < KitDefinition.ARMOR_SIZE; i++) {
             if (armor[i] != null) {
                 pane.addItem(new GuiItem(armor[i].clone(), gui.plugin()), 1 + i, ARMOR_ROW);
             }
         }
-        if (staged.offhand() != null) {
-            pane.addItem(new GuiItem(staged.offhand().clone(), gui.plugin()), OFFHAND_X, ARMOR_ROW);
+        if (purchased.arrangementOffhand() != null) {
+            pane.addItem(new GuiItem(purchased.arrangementOffhand().clone(), gui.plugin()),
+                    OFFHAND_X, ARMOR_ROW);
         }
-        // Non-editable filler so the armor/offhand row reads as a labelled equipment strip.
         pane.addItem(new GuiItem(GuiItems.named(Material.GRAY_STAINED_GLASS_PANE,
                 "<gray>Armor"), gui.plugin()), 0, ARMOR_ROW);
         pane.addItem(new GuiItem(GuiItems.named(Material.GRAY_STAINED_GLASS_PANE,
                 "<gray>Offhand"), gui.plugin()), 5, ARMOR_ROW);
+        pane.addItem(new GuiItem(GuiItems.named(Material.PAPER, "<gray>Consumables",
+                consumableLore(snapshot.get())), gui.plugin()), 4, FOOTER_ROW);
 
         pane.addItem(new GuiItem(GuiItems.named(Material.LIME_WOOL, "<green>Save Loadout"),
                 event -> onSave(), gui.plugin()), SAVE_X, FOOTER_ROW);
@@ -90,6 +98,24 @@ public final class LoadoutEditorMenu {
         chest.setOnClose(event -> onClose(menuToken));
         chest.addPane(Slot.fromXY(0, 0), pane);
         chest.show(player);
+    }
+
+    private static List<String> consumableLore(RoundPlayerState state) {
+        Map<ItemStack, Integer> combined = new java.util.HashMap<>();
+        state.baseKit().consumableCounts().forEach((k, v) ->
+                LoadoutService.addConsumable(combined, k, v));
+        state.purchased().consumableCounts().forEach((k, v) ->
+                LoadoutService.addConsumable(combined, k, v));
+        List<String> lore = new ArrayList<>();
+        combined.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey(
+                        java.util.Comparator.comparing(s -> s.getType().name())))
+                .limit(6)
+                .forEach(e -> lore.add("<gray>" + e.getKey().getType().name().toLowerCase()
+                        .replace('_', ' ') + " <white>×" + e.getValue()));
+        if (combined.size() > 6) lore.add("<gray>+" + (combined.size() - 6) + " more");
+        if (lore.isEmpty()) lore.add("<gray>None carried");
+        return lore;
     }
 
     static boolean isEditable(int rawSlot) {
@@ -104,14 +130,21 @@ public final class LoadoutEditorMenu {
             player.closeInventory();
             return;
         }
-        Loadout staged = readStaged(chest.getInventory());
-        if (gui.loadouts().commitIfConserved(player.getUniqueId(), staged)) {
+        Inventory top = chest.getInventory();
+        ItemStack[] storage = new ItemStack[KitDefinition.STORAGE_SIZE];
+        for (int slot = 0; slot < storage.length; slot++) storage[slot] = present(top.getItem(slot));
+        ItemStack[] armor = new ItemStack[KitDefinition.ARMOR_SIZE];
+        int rowStart = ARMOR_ROW * 9;
+        for (int i = 0; i < armor.length; i++) armor[i] = present(top.getItem(rowStart + 1 + i));
+        ItemStack offhand = present(top.getItem(rowStart + OFFHAND_X));
+
+        if (gui.loadouts().commitArrangement(player.getUniqueId(), storage, armor, offhand)) {
             committed = true;
             clearCursor();
             gui.loadouts().applyTo(player);
             GuiService.message(player, "<green>Loadout saved.");
         } else {
-            GuiService.message(player, "<red>That loadout is not valid (items changed); discarded.");
+            GuiService.message(player, "<red>That arrangement is not valid (items changed); discarded.");
         }
         player.closeInventory();
     }
@@ -124,8 +157,9 @@ public final class LoadoutEditorMenu {
     private void onClose(long menuToken) {
         gui.unregister(player, menuToken);
         clearCursor();
-        // Discard-or-confirm: the authoritative state always wins on close, which also
-        // wipes anything staged that was moved toward the player's real inventory.
+        // Discard-or-confirm: reconcile (min-rule; can only lower counts) then reapply the
+        // authoritative composition. Staged leaks into the real inventory are wiped.
+        gui.loadouts().reconcileConsumables(player);
         gui.loadouts().applyTo(player);
     }
 
@@ -135,20 +169,6 @@ public final class LoadoutEditorMenu {
         } catch (RuntimeException ignored) {
             // applyTo in onClose overwrites inventory contents regardless
         }
-    }
-
-    private Loadout readStaged(Inventory inventory) {
-        ItemStack[] storage = new ItemStack[KitDefinition.STORAGE_SIZE];
-        for (int slot = 0; slot < storage.length; slot++) {
-            storage[slot] = present(inventory.getItem(slot));
-        }
-        ItemStack[] armor = new ItemStack[KitDefinition.ARMOR_SIZE];
-        int rowStart = ARMOR_ROW * 9;
-        for (int i = 0; i < armor.length; i++) {
-            armor[i] = present(inventory.getItem(rowStart + 1 + i));
-        }
-        ItemStack offhand = present(inventory.getItem(rowStart + OFFHAND_X));
-        return new Loadout(storage, armor, offhand);
     }
 
     private static ItemStack present(ItemStack stack) {

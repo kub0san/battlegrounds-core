@@ -116,6 +116,52 @@ class FfaModeTest {
     }
 
     @Test
+    void consumedArrowsAreNotReplenishedOnRespawn() {
+        // Victim joined with kit arrows; simulate shooting every arrow away.
+        for (int i = 0; i < 36; i++) {
+            ItemStack stack = victim.getInventory().getItem(i);
+            if (stack != null && stack.getType() == Material.ARROW) {
+                victim.getInventory().setItem(i, null);
+            }
+        }
+        assertEquals(0, countArrows(victim));
+
+        harness.service.onDeath(victim, killer);
+        harness.service.onRespawn(victim);
+
+        assertEquals(0, countArrows(victim));
+        assertEquals(0, harness.loadouts.consumableCount(victim.getUniqueId(), Material.ARROW));
+        assertEquals(Material.IRON_SWORD, victim.getInventory().getItem(0).getType());
+    }
+
+    private static int countArrows(PlayerMock player) {
+        int total = 0;
+        for (ItemStack stack : player.getInventory().getStorageContents()) {
+            if (stack != null && stack.getType() == Material.ARROW) total += stack.getAmount();
+        }
+        return total;
+    }
+
+    @Test
+    void pendingSnapshotIsRecoveredBeforeJoinGrant() {
+        PlayerMock late = harness.server.addPlayer();
+        late.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+        // Simulate a crashed previous session: a valid pending snapshot exists.
+        assertTrue(harness.sessions.capture(late) != null);
+        harness.sessions.restore(late); // sanity: capture/restore cycle works on this fake
+        late.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+        harness.sessions.capture(late);
+        late.getInventory().setItem(0, new ItemStack(Material.DIRT)); // stale temp state
+
+        assertTrue(harness.service.join(late));
+
+        // Original diamond was recovered, then a fresh snapshot taken, then kit granted.
+        assertEquals(Material.IRON_SWORD, late.getInventory().getItem(0).getType());
+        harness.service.leave(late);
+        assertEquals(Material.DIAMOND, late.getInventory().getItem(0).getType());
+    }
+
+    @Test
     void roundEndRestoresOriginalsAndClearsEconomy() {
         victim.getInventory().setItem(0, new ItemStack(Material.EMERALD)); // world pickup, not authoritative
         harness.service.onDeath(victim, killer);

@@ -1,6 +1,7 @@
 package com.hizeric.battlegrounds.loadout;
 
-import com.hizeric.battlegrounds.loadout.LoadoutService.Loadout;
+import com.hizeric.battlegrounds.config.PluginSettings;
+import com.hizeric.battlegrounds.config.SettingsHolder;
 import org.bukkit.Material;
 import org.bukkit.inventory.ItemStack;
 import org.junit.jupiter.api.AfterEach;
@@ -10,6 +11,7 @@ import org.mockbukkit.mockbukkit.MockBukkit;
 import org.mockbukkit.mockbukkit.ServerMock;
 import org.mockbukkit.mockbukkit.entity.PlayerMock;
 
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -19,13 +21,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class LoadoutServiceTest {
 
     private ServerMock server;
+    private SettingsHolder settings;
     private LoadoutService loadouts;
     private UUID player;
 
     @BeforeEach
     void setUp() {
         server = MockBukkit.mock();
-        loadouts = new LoadoutService();
+        settings = new SettingsHolder(PluginSettings.defaults());
+        loadouts = new LoadoutService(settings::get);
         player = UUID.randomUUID();
     }
 
@@ -34,80 +38,119 @@ class LoadoutServiceTest {
         MockBukkit.unmock();
     }
 
-    private Loadout withItem(Material material, int slot) {
+    private static ItemStack stack(Material material, int amount) {
+        return new ItemStack(material, amount);
+    }
+
+    private BaseKitAssignment baseWithSwordAndArrows() {
         ItemStack[] storage = new ItemStack[36];
-        storage[slot] = new ItemStack(material);
-        return new Loadout(storage, new ItemStack[4], null);
+        storage[0] = stack(Material.IRON_SWORD, 1);
+        return new BaseKitAssignment("ffa", storage, new ItemStack[4], null,
+                Map.of(stack(Material.ARROW, 1), 16));
     }
 
     @Test
-    void snapshotIsIsolatedFromAuthoritativeState() {
-        loadouts.start(player, withItem(Material.DIAMOND_SWORD, 0));
-        Loadout snapshot = loadouts.snapshot(player).orElseThrow();
-        snapshot.storage()[0].setAmount(7);
-        snapshot.storage()[1] = new ItemStack(Material.EMERALD);
+    void compositionPlacesBaseThenPurchasedThenConsumables() {
+        ItemStack[] purchasedStorage = new ItemStack[36];
+        purchasedStorage[0] = stack(Material.BOW, 1); // collides with base sword slot
+        loadouts.startPlayer(player, baseWithSwordAndArrows(),
+                new PurchasedEquipment(purchasedStorage, new ItemStack[4], null, Map.of()));
 
-        Loadout again = loadouts.snapshot(player).orElseThrow();
-        assertEquals(1, again.storage()[0].getAmount());
-        assertEquals(null, again.storage()[1]);
-    }
-
-    @Test
-    void addMergesIntoSimilarStacksThenEmptySlots() {
-        ItemStack[] storage = new ItemStack[36];
-        storage[0] = new ItemStack(Material.ARROW, 10);
-        loadouts.start(player, new Loadout(storage, new ItemStack[4], null));
-
-        assertTrue(loadouts.add(player, new ItemStack(Material.ARROW, 5)));
-        Loadout after = loadouts.snapshot(player).orElseThrow();
-        assertEquals(15, after.storage()[0].getAmount());
-    }
-
-    @Test
-    void addToFullLoadoutFailsWithoutPartialGrant() {
-        ItemStack[] storage = new ItemStack[36];
-        for (int i = 0; i < storage.length; i++) storage[i] = new ItemStack(Material.STONE, 64);
-        loadouts.start(player, new Loadout(storage, new ItemStack[4], null));
-
-        assertFalse(loadouts.canFit(player, new ItemStack(Material.DIRT)));
-        assertFalse(loadouts.add(player, new ItemStack(Material.DIRT)));
-        Loadout after = loadouts.snapshot(player).orElseThrow();
-        for (ItemStack stack : after.storage()) assertEquals(Material.STONE, stack.getType());
-    }
-
-    @Test
-    void commitAcceptsRearrangedAndRejectsCreatedOrRemovedItems() {
-        loadouts.start(player, withItem(Material.IRON_SWORD, 0));
-
-        Loadout rearranged = loadouts.snapshot(player).orElseThrow();
-        rearranged.storage()[5] = rearranged.storage()[0];
-        rearranged.storage()[0] = null;
-        assertTrue(loadouts.commitIfConserved(player, rearranged));
-        assertEquals(Material.IRON_SWORD,
-                loadouts.snapshot(player).orElseThrow().storage()[5].getType());
-
-        Loadout created = loadouts.snapshot(player).orElseThrow();
-        created.storage()[6] = new ItemStack(Material.DIAMOND);
-        assertFalse(loadouts.commitIfConserved(player, created));
-
-        Loadout removed = loadouts.snapshot(player).orElseThrow();
-        removed.storage()[5] = null;
-        assertFalse(loadouts.commitIfConserved(player, removed));
-    }
-
-    @Test
-    void applyToOverwritesLiveInventory() {
         PlayerMock mock = server.addPlayer();
-        loadouts.start(mock.getUniqueId(), withItem(Material.BOW, 2));
-
+        loadouts.startPlayer(mock.getUniqueId(), baseWithSwordAndArrows(),
+                new PurchasedEquipment(purchasedStorage, new ItemStack[4], null, Map.of()));
         assertTrue(loadouts.applyTo(mock));
-        assertEquals(Material.BOW, mock.getInventory().getItem(2).getType());
-        assertEquals(null, mock.getInventory().getItem(0));
+
+        assertEquals(Material.IRON_SWORD, mock.getInventory().getItem(0).getType());
+        assertEquals(Material.BOW, mock.getInventory().getItem(1).getType()); // displaced
+        assertEquals(Material.ARROW, mock.getInventory().getItem(2).getType());
+        assertEquals(16, mock.getInventory().getItem(2).getAmount());
+    }
+
+    @Test
+    void consumableReconciliationOnlyDecreases() {
+        PlayerMock mock = server.addPlayer();
+        loadouts.startPlayer(mock.getUniqueId(), baseWithSwordAndArrows(),
+                PurchasedEquipment.empty());
+        loadouts.applyTo(mock);
+        // Live inventory now holds 16 arrows. Player shoots 6 (3 stacks worth removed).
+        mock.getInventory().setItem(1, stack(Material.ARROW, 10));
+
+        loadouts.reconcileConsumables(mock);
+        assertEquals(10, loadouts.consumableCount(mock.getUniqueId(), Material.ARROW));
+
+        // Picking up world arrows afterwards must not raise the authoritative count.
+        mock.getInventory().setItem(2, stack(Material.ARROW, 64));
+        loadouts.reconcileConsumables(mock);
+        assertEquals(10, loadouts.consumableCount(mock.getUniqueId(), Material.ARROW));
+    }
+
+    @Test
+    void arrangementCommitConservesPurchasedDurablesOnly() {
+        ItemStack[] purchasedStorage = new ItemStack[36];
+        purchasedStorage[3] = stack(Material.SHIELD, 1);
+        loadouts.startPlayer(player, baseWithSwordAndArrows(),
+                new PurchasedEquipment(purchasedStorage, new ItemStack[4], null, Map.of()));
+
+        ItemStack[] rearranged = new ItemStack[36];
+        rearranged[7] = stack(Material.SHIELD, 1);
+        assertTrue(loadouts.commitArrangement(player, rearranged, new ItemStack[4], null));
+
+        ItemStack[] created = new ItemStack[36];
+        created[7] = stack(Material.SHIELD, 1);
+        created[8] = stack(Material.DIAMOND, 1);
+        assertFalse(loadouts.commitArrangement(player, created, new ItemStack[4], null));
+
+        ItemStack[] withBaseKitItem = new ItemStack[36];
+        withBaseKitItem[7] = stack(Material.SHIELD, 1);
+        withBaseKitItem[9] = stack(Material.IRON_SWORD, 1);
+        assertFalse(loadouts.commitArrangement(player, withBaseKitItem, new ItemStack[4], null));
+    }
+
+    @Test
+    void arrangementRejectsNonArmorInArmorSlots() {
+        loadouts.startPlayer(player, baseWithSwordAndArrows(),
+                new PurchasedEquipment(new ItemStack[36], new ItemStack[4],
+                        stack(Material.SHIELD, 1), Map.of()));
+
+        ItemStack[] armor = new ItemStack[4];
+        armor[2] = stack(Material.SHIELD, 1);
+        assertFalse(loadouts.commitArrangement(player, new ItemStack[36], armor, null));
+        assertTrue(loadouts.commitArrangement(player, new ItemStack[36],
+                new ItemStack[4], stack(Material.SHIELD, 1)));
+    }
+
+    @Test
+    void fitsRejectsOverfullComposition() {
+        ItemStack[] baseStorage = new ItemStack[36];
+        for (int i = 0; i < 36; i++) baseStorage[i] = stack(Material.STONE, 64);
+        ItemStack[] baseArmor = new ItemStack[4];
+        for (int i = 0; i < 4; i++) baseArmor[i] = stack(Material.STONE, 64);
+        ItemStack[] purchasedStorage = new ItemStack[36];
+        purchasedStorage[0] = stack(Material.DIRT, 1);
+        RoundPlayerState state = new RoundPlayerState(
+                new BaseKitAssignment("ffa", baseStorage, baseArmor,
+                        stack(Material.STONE, 64), Map.of()),
+                new PurchasedEquipment(purchasedStorage, new ItemStack[4], null, Map.of()),
+                new java.util.HashMap<>());
+        assertFalse(loadouts.fits(state));
+    }
+
+    @Test
+    void snapshotStateIsIsolated() {
+        loadouts.startPlayer(player, baseWithSwordAndArrows(), PurchasedEquipment.empty());
+        RoundPlayerState copy = loadouts.snapshotState(player).orElseThrow();
+        copy.baseKit().storage()[0].setAmount(9);
+        copy.purchased().consumableCounts().clear();
+
+        RoundPlayerState again = loadouts.snapshotState(player).orElseThrow();
+        assertEquals(1, again.baseKit().storage()[0].getAmount());
+        assertEquals(16, loadouts.consumableCount(player, Material.ARROW));
     }
 
     @Test
     void clearRoundDropsEverything() {
-        loadouts.start(player, withItem(Material.BOW, 0));
+        loadouts.startPlayer(player, baseWithSwordAndArrows(), PurchasedEquipment.empty());
         loadouts.clearRound();
         assertFalse(loadouts.has(player));
     }

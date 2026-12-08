@@ -20,11 +20,20 @@ import java.util.logging.Logger;
  */
 public final class MarketCatalog {
 
+    /** Offers beyond this count fail the whole catalogue closed (see {@link #from}). */
+    public static final int MAX_OFFERS = 36;
+
     private final List<MarketOffer> offers;
     private final Map<String, MarketOffer> byId;
+    private final boolean enabled;
 
     public MarketCatalog(List<MarketOffer> offers) {
+        this(offers, true);
+    }
+
+    public MarketCatalog(List<MarketOffer> offers, boolean enabled) {
         this.offers = offers == null ? List.of() : List.copyOf(offers);
+        this.enabled = enabled;
         Map<String, MarketOffer> map = new LinkedHashMap<>();
         for (MarketOffer offer : this.offers) map.put(offer.id(), offer);
         this.byId = Map.copyOf(map);
@@ -34,8 +43,14 @@ public final class MarketCatalog {
         return offers;
     }
 
+    /** False when validation failed the catalogue closed (>36 offers, or none valid). */
+    public boolean enabled() {
+        return enabled;
+    }
+
     public Optional<MarketOffer> find(String id) {
-        return id == null ? Optional.empty() : Optional.ofNullable(byId.get(id));
+        if (!enabled || id == null) return Optional.empty();
+        return Optional.ofNullable(byId.get(id));
     }
 
     public static MarketCatalog from(FileConfiguration config, Logger logger) {
@@ -51,7 +66,15 @@ public final class MarketCatalog {
             }
         }
         if (accepted.isEmpty()) {
-            logger.warning("ffa.market.offers defined no valid offers; the market will be empty");
+            logger.severe("ffa.market.offers defined no valid offers; the market is DISABLED "
+                    + "until the configuration is fixed and reloaded");
+            return new MarketCatalog(List.of(), false);
+        }
+        if (accepted.size() > MAX_OFFERS) {
+            logger.severe("ffa.market.offers defines " + accepted.size() + " offers (max "
+                    + MAX_OFFERS + "); the market is DISABLED until the catalogue is reduced "
+                    + "and reloaded");
+            return new MarketCatalog(new ArrayList<>(accepted.values()), false);
         }
         return new MarketCatalog(new ArrayList<>(accepted.values()));
     }

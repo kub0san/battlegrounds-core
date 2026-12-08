@@ -41,6 +41,22 @@ public interface GameMode {
     default void onDisable() {
     }
 
+    /**
+     * Pre-join gate, consulted before teleport/roster admission. Return false to deny the join
+     * (the mode is responsible for telling the player why).
+     */
+    default boolean canJoin(Player player) {
+        return true;
+    }
+
+    /** A player connected to the server (distinct from round {@link #onJoin}). */
+    default void onServerJoin(Player player) {
+    }
+
+    /** The plugin enabled; recover any state left by a previous lifecycle. */
+    default void onEnable() {
+    }
+
     /** Extra early-end condition; the time limit always ends a round regardless. */
     default boolean isRoundComplete(Round round) {
         return false;

@@ -51,7 +51,7 @@ public final class BattlegroundsCore extends JavaPlugin {
 
         // FFA gameplay services (all round-scoped state lives in these, not in RoundService).
         CreditService credits = new CreditService(settings::get);
-        LoadoutService loadouts = new LoadoutService();
+        LoadoutService loadouts = new LoadoutService(settings::get);
         KitService kits = new KitService(settings::get);
         MarketService market = new MarketService(this, settings::get, credits, loadouts);
         PlayerSessionService sessions = new PlayerSessionService(

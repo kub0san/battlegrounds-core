@@ -22,6 +22,42 @@ hub:
 ffa:
   starting-credits: 0        # balance every participant starts a round with
   credits-per-kill: 10       # awarded per valid player kill
+  # Consumable materials: tracked as authoritative counts that only decrease; never
+  # refilled by respawn or the loadout editor. Anything not listed is durable equipment.
+  consumables:
+    - ARROW
+    - BREAD
+    - BEEF
+    - COOKED_BEEF
+    - PORKCHOP
+    - COOKED_PORKCHOP
+    - CHICKEN
+    - COOKED_CHICKEN
+    - MUTTON
+    - COOKED_MUTTON
+    - RABBIT
+    - COOKED_RABBIT
+    - COD
+    - COOKED_COD
+    - SALMON
+    - COOKED_SALMON
+    - GOLDEN_APPLE
+    - ENCHANTED_GOLDEN_APPLE
+    - ENDER_PEARL
+    - CHORUS_FRUIT
+    - SNOWBALL
+    - EGG
+    - SPLASH_POTION
+    - LINGERING_POTION
+    - FIREWORK_ROCKET
+    - MILK_BUCKET
+    - HONEY_BOTTLE
+    - OMINOUS_BOTTLE
+    - MUSHROOM_STEW
+    - RABBIT_STEW
+    - BEETROOT_SOUP
+    - SUSPICIOUS_STEW
+    - PUFFERFISH
   kit:
     storage:
       - { material: IRON_SWORD, amount: 1, slot: 0 }
