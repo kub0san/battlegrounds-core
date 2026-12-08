@@ -1,6 +1,9 @@
 package com.hizeric.battlegrounds.round;
 
 import org.bukkit.Location;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
+import org.bukkit.entity.Projectile;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.PlayerDeathEvent;
@@ -24,13 +27,49 @@ public final class RoundListener implements Listener {
 
     @EventHandler
     public void onDeath(PlayerDeathEvent event) {
-        rounds.onDeath(event.getEntity());
+        Player victim = event.getEntity();
+        boolean respawning = rounds.onDeath(victim, killerOf(event));
+        if (respawning) {
+            // The authoritative round loadout is reapplied on respawn; world drops of it
+            // would duplicate round equipment outside the loadout's ownership.
+            event.setKeepInventory(true);
+            event.getDrops().clear();
+        }
+    }
+
+    /**
+     * Attributes a death to a player from authoritative server data only: the damage source's
+     * causing entity, a projectile's shooter, or the victim's recorded killer. Anything else
+     * (environment, self, mobs) attributes nobody.
+     */
+    static Player killerOf(PlayerDeathEvent event) {
+        Player victim = event.getEntity();
+        try {
+            var source = event.getDamageSource();
+            if (source != null) {
+                Player causing = playerOf(source.getCausingEntity());
+                if (causing != null) return causing;
+                Player direct = playerOf(source.getDirectEntity());
+                if (direct != null) return direct;
+            }
+        } catch (RuntimeException ignored) {
+            // fall through to the recorded killer below
+        }
+        return victim.getKiller();
+    }
+
+    private static Player playerOf(Entity entity) {
+        if (entity instanceof Player player) return player;
+        if (entity instanceof Projectile projectile
+                && projectile.getShooter() instanceof Player player) return player;
+        return null;
     }
 
     @EventHandler
     public void onRespawn(PlayerRespawnEvent event) {
         Location target = rounds.respawnLocation(event.getPlayer());
         if (target != null) event.setRespawnLocation(target);
+        rounds.onRespawn(event.getPlayer());
     }
 
     @EventHandler

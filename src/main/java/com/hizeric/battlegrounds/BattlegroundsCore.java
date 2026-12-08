@@ -8,7 +8,13 @@ import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import com.hizeric.battlegrounds.command.BgCommand;
 import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.config.SettingsHolder;
-import com.hizeric.battlegrounds.mode.RespawnMode;
+import com.hizeric.battlegrounds.economy.CreditService;
+import com.hizeric.battlegrounds.gui.GuiService;
+import com.hizeric.battlegrounds.kit.KitService;
+import com.hizeric.battlegrounds.loadout.LoadoutService;
+import com.hizeric.battlegrounds.market.MarketService;
+import com.hizeric.battlegrounds.mode.FfaMode;
+import com.hizeric.battlegrounds.player.PlayerSessionService;
 import com.hizeric.battlegrounds.round.RestoreProgress;
 import com.hizeric.battlegrounds.round.RoundListener;
 import com.hizeric.battlegrounds.round.RoundService;
@@ -16,6 +22,7 @@ import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.nio.file.Path;
 import java.util.List;
 
 /**
@@ -42,12 +49,26 @@ public final class BattlegroundsCore extends JavaPlugin {
         ArenaProtection protection = new ArenaProtection(settings::get, arenaStore::region);
         getServer().getPluginManager().registerEvents(protection, this);
 
+        // FFA gameplay services (all round-scoped state lives in these, not in RoundService).
+        CreditService credits = new CreditService(settings::get);
+        LoadoutService loadouts = new LoadoutService();
+        KitService kits = new KitService(settings::get);
+        MarketService market = new MarketService(this, settings::get, credits, loadouts);
+        PlayerSessionService sessions = new PlayerSessionService(
+                Path.of(getDataFolder().getPath(), "player-snapshots"), getLogger());
+        FfaMode mode = new FfaMode(credits, loadouts, kits, market, sessions, settings::get);
+
         rounds = new RoundService(this, settings, arenaStore, snapshots, arenaStatus, engine,
-                protection, new RespawnMode(), new RestoreProgress());
+                protection, mode, new RestoreProgress());
+        market.bindRound(rounds::round);
+
+        GuiService gui = new GuiService(this, rounds, credits, loadouts, market);
+        mode.attachGui(gui);
+
         getServer().getPluginManager().registerEvents(new RoundListener(rounds), this);
 
         BgCommand command = new BgCommand(this, rounds, arenaStore, snapshots, settings,
-                protection, arenaStatus);
+                protection, arenaStatus, gui);
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event ->
                 event.registrar().register("bg", "Battlegrounds command",
                         List.of("battleground"), command));

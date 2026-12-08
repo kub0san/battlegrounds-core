@@ -7,7 +7,12 @@ import com.hizeric.battlegrounds.arena.BlockPosition;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.config.SettingsHolder;
-import com.hizeric.battlegrounds.mode.RespawnMode;
+import com.hizeric.battlegrounds.economy.CreditService;
+import com.hizeric.battlegrounds.kit.KitService;
+import com.hizeric.battlegrounds.loadout.LoadoutService;
+import com.hizeric.battlegrounds.market.MarketService;
+import com.hizeric.battlegrounds.mode.FfaMode;
+import com.hizeric.battlegrounds.player.PlayerSessionService;
 import org.bukkit.Location;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.mockbukkit.mockbukkit.MockBukkit;
@@ -35,6 +40,12 @@ public final class RoundTestHarness {
     public final ArenaProtection protection;
     public final ArenaStatus status;
     public final RoundService service;
+    public final CreditService credits;
+    public final LoadoutService loadouts = new LoadoutService();
+    public final KitService kits;
+    public final MarketService market;
+    public final PlayerSessionService sessions;
+    public final FfaMode mode;
 
     public RoundTestHarness(Path tempDir) {
         server = MockBukkit.mock();
@@ -60,8 +71,14 @@ public final class RoundTestHarness {
         status = new ArenaStatus(store, snapshots);
         protection = new ArenaProtection(settings::get, store::region);
         server.getPluginManager().registerEvents(protection, plugin);
+        credits = new CreditService(settings::get);
+        kits = new KitService(settings::get);
+        market = new MarketService(plugin, settings::get, credits, loadouts);
+        sessions = new PlayerSessionService(tempDir.resolve("player-snapshots"), Logger.getLogger("test"));
+        mode = new FfaMode(credits, loadouts, kits, market, sessions, settings::get);
         service = new RoundService(plugin, settings, store, snapshots, status, restore,
-                protection, new RespawnMode(), new RestoreProgress());
+                protection, mode, new RestoreProgress());
+        market.bindRound(service::round);
         server.getPluginManager().registerEvents(new RoundListener(service), plugin);
     }
 
@@ -70,7 +87,7 @@ public final class RoundTestHarness {
         emptyStore.load();
         ArenaStatus emptyStatus = new ArenaStatus(emptyStore, snapshots);
         return new RoundService(plugin, settings, emptyStore, snapshots, emptyStatus, restore,
-                protection, new RespawnMode(), new RestoreProgress());
+                protection, mode, new RestoreProgress());
     }
 
     public void close() {

@@ -11,6 +11,7 @@ import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.config.SettingsHolder;
+import com.hizeric.battlegrounds.gui.GuiService;
 import com.hizeric.battlegrounds.round.EndReason;
 import com.hizeric.battlegrounds.round.RoundService;
 import com.hizeric.battlegrounds.round.RoundState;
@@ -46,6 +47,7 @@ public final class BgCommand implements BasicCommand {
     private final SettingsHolder settings;
     private final ArenaProtection protection;
     private final ArenaStatus arenaStatus;
+    private final GuiService gui;
     private final Map<UUID, Corner> pos1 = new HashMap<>();
     private final Map<UUID, Corner> pos2 = new HashMap<>();
 
@@ -54,7 +56,7 @@ public final class BgCommand implements BasicCommand {
 
     public BgCommand(JavaPlugin plugin, RoundService rounds, ArenaStore arenaStore,
                      ArenaSnapshotStore snapshotStore, SettingsHolder settings,
-                     ArenaProtection protection, ArenaStatus arenaStatus) {
+                     ArenaProtection protection, ArenaStatus arenaStatus, GuiService gui) {
         this.plugin = plugin;
         this.rounds = rounds;
         this.arenaStore = arenaStore;
@@ -62,6 +64,7 @@ public final class BgCommand implements BasicCommand {
         this.settings = settings;
         this.protection = protection;
         this.arenaStatus = arenaStatus;
+        this.gui = gui;
     }
 
     @Override
@@ -84,6 +87,8 @@ public final class BgCommand implements BasicCommand {
             case "help" -> help(sender);
             case "join" -> join(sender);
             case "leave" -> leave(sender);
+            case "market" -> market(sender);
+            case "loadout" -> loadout(sender);
             case "round" -> round(sender, args);
             case "restore" -> restore(sender);
             case "map" -> map(sender, args);
@@ -100,7 +105,7 @@ public final class BgCommand implements BasicCommand {
     @Override
     public Collection<String> suggest(CommandSourceStack source, String[] args) {
         if (args.length <= 1) {
-            return List.of("help", "join", "leave", "round", "restore", "map",
+            return List.of("help", "join", "leave", "market", "loadout", "round", "restore", "map",
                     "pos1", "pos2", "setregion", "setspawn", "sethub", "reload");
         }
         if (args.length == 2 && args[0].equalsIgnoreCase("round")) {
@@ -120,6 +125,8 @@ public final class BgCommand implements BasicCommand {
         msg(sender, "<gray>Battlegrounds commands:");
         msg(sender, "<white>/bg join <gray>- enter the round");
         msg(sender, "<white>/bg leave <gray>- return to the hub");
+        msg(sender, "<white>/bg market <gray>- spend round credits");
+        msg(sender, "<white>/bg loadout <gray>- arrange round equipment");
         if (!sender.hasPermission("battlegrounds.admin")) return;
         msg(sender, "<white>/bg round start|end|settime <seconds>");
         msg(sender, "<white>/bg restore <gray>- retry a locked arena");
@@ -139,6 +146,18 @@ public final class BgCommand implements BasicCommand {
         if (!requireUse(sender)) return;
         Player player = playerSender(sender);
         if (player != null) rounds.leave(player);
+    }
+
+    private void market(CommandSender sender) {
+        if (!requireUse(sender)) return;
+        Player player = playerSender(sender);
+        if (player != null && gui != null) gui.openMarket(player);
+    }
+
+    private void loadout(CommandSender sender) {
+        if (!requireUse(sender)) return;
+        Player player = playerSender(sender);
+        if (player != null && gui != null) gui.openLoadout(player);
     }
 
     private void round(CommandSender sender, String[] args) {

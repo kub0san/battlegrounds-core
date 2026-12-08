@@ -18,7 +18,8 @@ Paper plugin, Java 25, base package `com.hizeric.battlegrounds`. Licensed GPL-3.
   with physics off. Never `Thread.sleep`.
 - Any failed restore leaves the round `LOCKED`; only a verified reconcile reopens it.
 - One plugin dependency: PacketEvents (declared in `paper-plugin.yml`). No WorldEdit,
-  FAWE, WorldGuard or bundled libraries.
+  FAWE or WorldGuard. InventoryFramework 0.12.2 is the one bundled library: shaded and
+  relocated to `com.hizeric.battlegrounds.inventoryframework` via Shadow for the GUIs.
 - Commands register through Paper's Brigadier lifecycle (`LifecycleEvents.COMMANDS` +
   `BasicCommand`); `paper-plugin.yml` has no `commands` section.
 - Block states only: block-entity contents are not restored.

@@ -1,5 +1,6 @@
 plugins {
     java
+    id("com.gradleup.shadow") version "9.6.1"
 }
 
 group = "com.hizeric"
@@ -18,8 +19,14 @@ val junit = "org.junit.jupiter:junit-jupiter:6.1.3"
 
 dependencies {
     compileOnly(paperFloorApi)
+    // InventoryFramework GUI library (same version as pvp-core), shaded below. It is a
+    // bundled runtime library, not a server plugin dependency.
+    implementation("com.github.stefvanschie.inventoryframework:IF:0.12.2")
     testImplementation(paperFloorApi)
     testImplementation(mockBukkitFloor)
+    // InventoryFramework references commons-lang, which Paper provides on a real server
+    // but MockBukkit does not bring along.
+    testImplementation("commons-lang:commons-lang:2.6")
     testImplementation(junit)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
@@ -31,6 +38,8 @@ val paper26Test = sourceSets.create("paper26Test") {
 
 dependencies {
     "paper26TestImplementation"(paper26Api)
+    "paper26TestImplementation"("com.github.stefvanschie.inventoryframework:IF:0.12.2")
+    "paper26TestImplementation"("commons-lang:commons-lang:2.6")
     "paper26TestImplementation"(mockBukkit26)
     "paper26TestImplementation"(junit)
     "paper26TestRuntimeOnly"("org.junit.platform:junit-platform-launcher")
@@ -68,3 +77,21 @@ tasks.register<Test>("paper26Test") {
 }
 
 tasks.named("check") { dependsOn("paper26Test") }
+
+// The plugin ships InventoryFramework inside a shaded jar. Disable the plain jar: it
+// writes the same filename and would otherwise replace the shaded jar (dropping the
+// bundled library and relocated classes) during build.
+tasks.jar {
+    enabled = false
+}
+
+tasks.shadowJar {
+    archiveClassifier.set("")
+    relocate("com.github.stefvanschie.inventoryframework", "com.hizeric.battlegrounds.inventoryframework")
+    // Paper targets before 26.1 need the spigot mappings namespace in the manifest.
+    manifest {
+        attributes["paperweight-mappings-namespace"] = "spigot"
+    }
+}
+
+tasks.named("build") { dependsOn("shadowJar") }

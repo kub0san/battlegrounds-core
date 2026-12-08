@@ -1,0 +1,67 @@
+package com.hizeric.battlegrounds.gui.loadout;
+
+import com.hizeric.battlegrounds.gui.GuiService;
+import com.hizeric.battlegrounds.round.RoundTestHarness;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockbukkit.mockbukkit.entity.PlayerMock;
+
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class LoadoutEditorMenuTest {
+
+    private RoundTestHarness harness;
+
+    @TempDir
+    Path tempDir;
+
+    @BeforeEach
+    void setUp() {
+        harness = new RoundTestHarness(tempDir);
+    }
+
+    @AfterEach
+    void tearDown() {
+        harness.close();
+    }
+
+    @Test
+    void editableSlotsAreStorageArmorAndOffhandOnly() {
+        assertTrue(LoadoutEditorMenu.isEditable(0));
+        assertTrue(LoadoutEditorMenu.isEditable(35));
+        assertFalse(LoadoutEditorMenu.isEditable(36)); // armor label filler
+        assertTrue(LoadoutEditorMenu.isEditable(37));  // FEET
+        assertTrue(LoadoutEditorMenu.isEditable(40));  // HEAD
+        assertFalse(LoadoutEditorMenu.isEditable(41)); // offhand label filler
+        assertTrue(LoadoutEditorMenu.isEditable(42));  // offhand
+        assertFalse(LoadoutEditorMenu.isEditable(45)); // footer (save/discard)
+        assertFalse(LoadoutEditorMenu.isEditable(-1));
+    }
+
+    @Test
+    void marketAndLoadoutRefuseNonParticipants() {
+        GuiService gui = new GuiService(harness.plugin, harness.service, harness.credits,
+                harness.loadouts, harness.market);
+        PlayerMock outsider = harness.server.addPlayer();
+
+        assertFalse(gui.openMarket(outsider));
+        assertFalse(gui.openLoadout(outsider));
+    }
+
+    @Test
+    void participantOpensMarketInMockBukkit() {
+        GuiService gui = new GuiService(harness.plugin, harness.service, harness.credits,
+                harness.loadouts, harness.market);
+        harness.service.join(harness.player);
+
+        assertTrue(gui.openMarket(harness.player));
+        // The market is a chest GUI, not the player's own inventory.
+        assertFalse(harness.player.getOpenInventory().getTopInventory()
+                .equals(harness.player.getInventory()));
+    }
+}

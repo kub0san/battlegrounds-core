@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class BgCommandTest {
 
@@ -26,7 +27,9 @@ class BgCommandTest {
     void setUp() {
         harness = new RoundTestHarness(tempDir);
         command = new BgCommand(harness.plugin, harness.service, harness.store,
-                harness.snapshots, harness.settings, harness.protection, harness.status);
+                harness.snapshots, harness.settings, harness.protection, harness.status,
+                new com.hizeric.battlegrounds.gui.GuiService(harness.plugin, harness.service,
+                        harness.credits, harness.loadouts, harness.market));
     }
 
     @AfterEach
@@ -108,6 +111,17 @@ class BgCommandTest {
 
         assertEquals(RoundState.RESTORING, harness.service.round().state());
         assertEquals(1, harness.restore.beginCount());
+    }
+
+    @Test
+    void marketAndLoadoutRequireRoundParticipation() {
+        harness.player.setOp(true);
+
+        command.execute(harness.player, new String[]{"market"});
+        assertTrue(harness.player.nextMessage().contains("only use the market"));
+
+        command.execute(harness.player, new String[]{"loadout"});
+        assertTrue(harness.player.nextMessage().contains("only use the loadout"));
     }
 
     @Test

@@ -282,7 +282,7 @@ class RoundServiceTest {
         ArmingStatus status = new ArmingStatus();
         RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
                 harness.snapshots, status, harness.restore, harness.protection,
-                new com.hizeric.battlegrounds.mode.RespawnMode(), new RestoreProgress());
+                harness.mode, new RestoreProgress());
         assertTrue(service.join(harness.player));
         service.endRound(EndReason.ADMIN);
         harness.restore.finish(false);
@@ -336,7 +336,7 @@ class RoundServiceTest {
         ArmingStatus status = new ArmingStatus();
         RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
                 harness.snapshots, status, harness.restore, harness.protection,
-                new com.hizeric.battlegrounds.mode.RespawnMode(), new RestoreProgress());
+                harness.mode, new RestoreProgress());
         assertTrue(service.join(harness.player));
         service.endRound(EndReason.ADMIN);
         harness.restore.finish(false);

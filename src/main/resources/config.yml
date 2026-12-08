@@ -15,3 +15,86 @@ hub:
   z: 0.5
   yaw: 0.0
   pitch: 0.0
+
+# FFA mode. Credits and purchases exist only for the active round.
+# Unknown materials, duplicate ids/slots and invalid prices are skipped with a
+# console warning on startup/reload; reload only applies while no round is running.
+ffa:
+  starting-credits: 0        # balance every participant starts a round with
+  credits-per-kill: 10       # awarded per valid player kill
+  kit:
+    storage:
+      - { material: IRON_SWORD, amount: 1, slot: 0 }
+      - { material: BOW, amount: 1, slot: 1 }
+      - { material: ARROW, amount: 16, slot: 2 }
+      - { material: COOKED_BEEF, amount: 4, slot: 3 }
+    armor:
+      - { material: IRON_HELMET, slot: HEAD }
+      - { material: IRON_CHESTPLATE, slot: CHEST }
+    # offhand: []              # optional single entry, e.g. { material: SHIELD, amount: 1 }
+  market:
+    offers:
+      - id: arrows
+        material: ARROW
+        name: "<white>Arrows <gray>x16"
+        lore: ["<gray>Restock your bow."]
+        price: 10
+        amount: 16
+        max-purchases: 0     # 0 = unlimited
+      - id: cooked_beef
+        material: COOKED_BEEF
+        name: "<white>Cooked Beef <gray>x4"
+        lore: ["<gray>Food for the fight."]
+        price: 20
+        amount: 4
+        max-purchases: 0
+      - id: bow
+        material: BOW
+        name: "<white>Bow"
+        lore: ["<gray>A ranged option."]
+        price: 40
+        amount: 1
+        max-purchases: 1
+      - id: golden_apple
+        material: GOLDEN_APPLE
+        name: "<gold>Golden Apple"
+        lore: ["<gray>Instant health and absorption."]
+        price: 40
+        amount: 1
+        max-purchases: 0
+      - id: shield
+        material: SHIELD
+        name: "<white>Shield"
+        lore: ["<gray>Blocks melee and arrows."]
+        price: 50
+        amount: 1
+        max-purchases: 1
+      - id: ender_pearls
+        material: ENDER_PEARL
+        name: "<dark_purple>Ender Pearls <gray>x2"
+        lore: ["<gray>Blink around the arena."]
+        price: 60
+        amount: 2
+        max-purchases: 0
+      - id: vitality
+        type: max-health
+        material: HEART_OF_THE_SEA
+        name: "<red>Vitality <gray>+4 max health"
+        lore: ["<gray>Permanent for this round.", "<gray>Max 3 purchases."]
+        price: 80
+        upgrade-amount: 4.0
+        max-purchases: 3
+      - id: diamond_sword
+        material: DIAMOND_SWORD
+        name: "<aqua>Diamond Sword"
+        lore: ["<gray>A serious upgrade."]
+        price: 150
+        amount: 1
+        max-purchases: 1
+      - id: diamond_chestplate
+        material: DIAMOND_CHESTPLATE
+        name: "<aqua>Diamond Chestplate"
+        lore: ["<gray>Heavy protection."]
+        price: 150
+        amount: 1
+        max-purchases: 1

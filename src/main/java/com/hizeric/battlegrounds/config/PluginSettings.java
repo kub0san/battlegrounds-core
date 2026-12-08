@@ -1,16 +1,22 @@
 package com.hizeric.battlegrounds.config;
 
+import com.hizeric.battlegrounds.kit.KitDefinition;
+import com.hizeric.battlegrounds.market.MarketCatalog;
+import com.hizeric.battlegrounds.market.MarketOffer;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.configuration.file.FileConfiguration;
 
+import java.util.List;
 import java.util.logging.Logger;
 
 /**
- * The few intentionally configurable values. Everything else is a Java constant.
+ * The intentionally configurable values. Everything else is a Java constant.
  *
- * <p>{@link #hub()} is cloned on the way in and out, so a caller cannot move the stored point.</p>
+ * <p>{@link #hub()} is cloned on the way in and out, so a caller cannot move the stored point.
+ * The FFA kit and market catalogue are parsed (and validated) on every load; see
+ * {@link KitDefinition} and {@link MarketCatalog}.</p>
  */
 public record PluginSettings(
         int roundDurationSeconds,
@@ -20,10 +26,16 @@ public record PluginSettings(
         int restoreMsPerTick,
         int restoreBlocksPerTick,
         int restoreChunksPerTick,
-        Location hub) {
+        Location hub,
+        int startingCredits,
+        int creditsPerKill,
+        KitDefinition kit,
+        List<MarketOffer> marketOffers) {
 
     public PluginSettings {
         hub = hub == null ? null : hub.clone();
+        kit = kit == null ? KitDefinition.defaults() : kit;
+        marketOffers = marketOffers == null ? MarketCatalog.defaults() : List.copyOf(marketOffers);
     }
 
     @Override
@@ -33,11 +45,13 @@ public record PluginSettings(
 
     public PluginSettings withHub(Location hub) {
         return new PluginSettings(roundDurationSeconds, roundWarningSeconds, pauseWhenEmpty,
-                protectionEnabled, restoreMsPerTick, restoreBlocksPerTick, restoreChunksPerTick, hub);
+                protectionEnabled, restoreMsPerTick, restoreBlocksPerTick, restoreChunksPerTick, hub,
+                startingCredits, creditsPerKill, kit, marketOffers);
     }
 
     public static PluginSettings defaults() {
-        return new PluginSettings(1200, 15, true, true, 5, 256, 4, null);
+        return new PluginSettings(1200, 15, true, true, 5, 256, 4, null,
+                0, 10, KitDefinition.defaults(), MarketCatalog.defaults());
     }
 
     public static PluginSettings from(FileConfiguration config, Logger logger) {
@@ -61,7 +75,13 @@ public record PluginSettings(
                 (float) config.getDouble("hub.yaw", 0.0),
                 (float) config.getDouble("hub.pitch", 0.0));
 
-        return new PluginSettings(duration, warning, pause, protection, ms, blocks, chunks, hub);
+        int startingCredits = clamp(config, logger, "ffa.starting-credits", 0, 0, 1_000_000);
+        int creditsPerKill = clamp(config, logger, "ffa.credits-per-kill", 10, 0, 10_000);
+        KitDefinition kit = KitDefinition.from(config, logger);
+        List<MarketOffer> offers = MarketCatalog.from(config, logger).offers();
+
+        return new PluginSettings(duration, warning, pause, protection, ms, blocks, chunks, hub,
+                startingCredits, creditsPerKill, kit, offers);
     }
 
     private static int clamp(FileConfiguration config, Logger logger, String path,

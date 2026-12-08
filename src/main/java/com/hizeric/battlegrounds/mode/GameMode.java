@@ -25,6 +25,22 @@ public interface GameMode {
         return EliminationDecision.RESPAWN;
     }
 
+    /**
+     * Killer-aware elimination. Modes that need kill attribution override this; the default
+     * delegates to {@link #onElimination(Round, Player)} so existing modes keep working.
+     */
+    default EliminationDecision onElimination(Round round, EliminationContext context) {
+        return onElimination(round, context.victim());
+    }
+
+    /** Called after a participant respawns, before gameplay resumes for them. */
+    default void onRespawn(Round round, Player player) {
+    }
+
+    /** Last chance to restore player state and release round state on plugin shutdown. */
+    default void onDisable() {
+    }
+
     /** Extra early-end condition; the time limit always ends a round regardless. */
     default boolean isRoundComplete(Round round) {
         return false;

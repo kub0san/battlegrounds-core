@@ -13,6 +13,7 @@ import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.config.SettingsHolder;
+import com.hizeric.battlegrounds.mode.EliminationContext;
 import com.hizeric.battlegrounds.mode.EliminationDecision;
 import com.hizeric.battlegrounds.mode.GameMode;
 import net.kyori.adventure.text.minimessage.MiniMessage;
@@ -82,6 +83,7 @@ public final class RoundService {
     }
 
     public void disable() {
+        modeCallback("onDisable", mode::onDisable);
         if (clockTask != null) {
             clockTask.cancel();
             clockTask = null;
@@ -316,25 +318,35 @@ public final class RoundService {
         // Empty roster pauses the clock (pause-when-empty); it never ends the round by itself.
     }
 
-    /** Records the respawn destination; the round-end check happens on the next clock tick. */
-    public void onDeath(Player player) {
-        if (player == null || !round.isParticipant(player.getUniqueId())) return;
+    /**
+     * Records the respawn destination; the round-end check happens on the next clock tick.
+     * Returns true when a participant respawns in-round (callers may then suppress death drops).
+     */
+    public boolean onDeath(Player victim, Player killer) {
+        if (victim == null || !round.isParticipant(victim.getUniqueId())) return false;
         EliminationDecision decision;
         try {
-            decision = mode.onElimination(round, player);
+            decision = mode.onElimination(round, new EliminationContext(victim, killer));
         } catch (RuntimeException exception) {
             plugin.getLogger().log(java.util.logging.Level.SEVERE,
                     "Game mode callback failed: onElimination", exception);
             decision = EliminationDecision.RESPAWN;
         }
         if (decision == EliminationDecision.ELIMINATE) {
-            round.leave(player.getUniqueId());
-            modeCallback("onQuit", () -> mode.onQuit(round, player));
-            respawnTargets.put(player.getUniqueId(), hub());
-        } else {
-            ArenaMap map = arenaStore.activeMap();
-            respawnTargets.put(player.getUniqueId(), map == null ? hub() : map.spawn());
+            round.leave(victim.getUniqueId());
+            modeCallback("onQuit", () -> mode.onQuit(round, victim));
+            respawnTargets.put(victim.getUniqueId(), hub());
+            return false;
         }
+        ArenaMap map = arenaStore.activeMap();
+        respawnTargets.put(victim.getUniqueId(), map == null ? hub() : map.spawn());
+        return true;
+    }
+
+    /** Notifies the mode after a participant respawned (e.g. to reapply round equipment). */
+    public void onRespawn(Player player) {
+        if (player == null || !round.isParticipant(player.getUniqueId())) return;
+        modeCallback("onRespawn", () -> mode.onRespawn(round, player));
     }
 
     public Location respawnLocation(Player player) {
