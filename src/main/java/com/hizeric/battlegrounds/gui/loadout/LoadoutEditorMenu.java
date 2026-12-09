@@ -13,6 +13,7 @@ import com.hizeric.battlegrounds.loadout.LoadoutService;
 import com.hizeric.battlegrounds.loadout.PurchasedEquipment;
 import com.hizeric.battlegrounds.loadout.RoundPlayerState;
 import net.kyori.adventure.text.minimessage.MiniMessage;
+import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
@@ -210,7 +211,12 @@ public final class LoadoutEditorMenu {
     private void onClose(long menuToken) {
         gui.unregister(player, menuToken);
         if (!intentionalClose && gui.eligible(player) && isDirty()) {
-            new DiscardConfirmMenu(gui, player, captureStaged()).show();
+            // Opening a GUI inside the close event re-fires this same close event for the
+            // editor inventory (openInventory closes the current one), recursing until
+            // StackOverflow. Capture now, open next tick.
+            DiscardConfirmMenu.StagedState staged = captureStaged();
+            Bukkit.getScheduler().runTask(gui.plugin(),
+                    () -> new DiscardConfirmMenu(gui, player, staged).show());
             return;
         }
         finishClose();

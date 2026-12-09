@@ -9,6 +9,7 @@ import com.hizeric.battlegrounds.gui.GuiService;
 import com.hizeric.battlegrounds.gui.common.GuiItems;
 import com.hizeric.battlegrounds.gui.common.GuiProtection;
 import net.kyori.adventure.text.minimessage.MiniMessage;
+import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
@@ -89,6 +90,8 @@ public final class DiscardConfirmMenu {
             return;
         }
         // Escape → reopen editor with staged state, so the player isn't surprised.
-        new LoadoutEditorMenu(gui, player, staged).show();
+        // Deferred: opening inside the close event re-fires it and recurses (see editor).
+        Bukkit.getScheduler().runTask(gui.plugin(),
+                () -> new LoadoutEditorMenu(gui, player, staged).show());
     }
 }
