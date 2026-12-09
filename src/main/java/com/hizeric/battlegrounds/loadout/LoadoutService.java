@@ -6,6 +6,7 @@ import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.inventory.meta.ItemMeta;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -91,7 +92,29 @@ public final class LoadoutService {
     public static ItemStack signature(ItemStack stack) {
         ItemStack key = stack.clone();
         key.setAmount(1);
+        // An empty meta materialised by a CraftInventory round-trip must not split a group
+        // from the same stack held without meta: equals/isSimilar treat them as different
+        // (their data-component maps differ even when every getter reads as default), which
+        // silently breaks arrangement conservation on a real server. Signature keys are
+        // grouping-only clones, so clearing an empty meta here never touches a real stack.
+        ItemMeta meta = key.getItemMeta();
+        if (meta != null && isEmptyMeta(meta)) key.setItemMeta(null);
         return key;
+    }
+
+    private static boolean isEmptyMeta(ItemMeta meta) {
+        if (meta.hasDisplayName() || meta.customName() != null || meta.hasLore()
+                || !meta.getEnchants().isEmpty() || meta.hasCustomModelData()
+                || meta.getItemModel() != null || meta.isUnbreakable()
+                || !meta.getItemFlags().isEmpty() || meta.isHideTooltip()) {
+            return false;
+        }
+        if (meta instanceof org.bukkit.inventory.meta.Damageable damageable
+                && damageable.getDamage() != 0) {
+            return false;
+        }
+        return !(meta instanceof org.bukkit.inventory.meta.Repairable repairable
+                && repairable.getRepairCost() != 0);
     }
 
     /** Total authoritative consumable count for a material (base + purchased). */
