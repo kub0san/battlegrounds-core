@@ -41,39 +41,47 @@ public final class MarketMenu {
             return;
         }
         long menuToken = gui.register(player);
-        List<MarketOffer> offers = gui.market().catalog().offers();
-        int shown = Math.min(offers.size(), MAX_OFFERS_SHOWN);
-        int rows = Math.max(2, Math.min(6, (int) Math.ceil(shown / 9.0) + 1));
-        int balance = gui.credits().balance(player.getUniqueId());
+        try {
+            List<MarketOffer> offers = gui.market().catalog().offers();
+            int shown = Math.min(offers.size(), MAX_OFFERS_SHOWN);
+            int rows = Math.max(2, Math.min(6, (int) Math.ceil(shown / 9.0) + 1));
+            int balance = gui.credits().balance(player.getUniqueId());
 
-        ChestGui chest = new ChestGui(rows, ComponentHolder.of(
-                MiniMessage.miniMessage().deserialize("<dark_aqua>Market <gray>(" + balance + " credits)")),
-                gui.plugin());
-        StaticPane pane = new StaticPane(9, rows);
+            ChestGui chest = new ChestGui(rows, ComponentHolder.of(
+                    MiniMessage.miniMessage().deserialize(
+                            "<dark_aqua>Market <gray>(" + balance + " credits)")), gui.plugin());
+            StaticPane pane = new StaticPane(9, rows);
 
-        for (int i = 0; i < shown; i++) {
-            MarketOffer offer = offers.get(i);
-            int purchased = gui.market().purchaseCount(player.getUniqueId(), offer.id());
-            List<String> lore = new ArrayList<>(offer.lore());
-            lore.add("<gold>Price: <white>" + offer.price() + " credits");
-            lore.add(offer.maxPurchases() > 0
-                    ? "<gray>Purchased: <white>" + purchased + "/" + offer.maxPurchases()
-                    : "<gray>Purchased: <white>" + purchased);
-            ItemStack icon = GuiItems.display(
-                    new ItemStack(offer.icon()), offer.name(), lore);
-            pane.addItem(new GuiItem(icon, event -> onBuy(offer.id()), gui.plugin()), i % 9, i / 9);
+            for (int i = 0; i < shown; i++) {
+                MarketOffer offer = offers.get(i);
+                int purchased = gui.market().purchaseCount(player.getUniqueId(), offer.id());
+                List<String> lore = new ArrayList<>(offer.lore());
+                lore.add("<gold>Price: <white>" + offer.price() + " credits");
+                lore.add(offer.maxPurchases() > 0
+                        ? "<gray>Purchased: <white>" + purchased + "/" + offer.maxPurchases()
+                        : "<gray>Purchased: <white>" + purchased);
+                ItemStack icon = GuiItems.display(new ItemStack(offer.icon()), offer.name(), lore);
+                pane.addItem(new GuiItem(icon, event -> onBuy(offer.id()), gui.plugin()), i % 9, i / 9);
+            }
+
+            int footerRow = rows - 1;
+            List<String> balanceLore = offers.size() > MAX_OFFERS_SHOWN
+                    ? List.of("<gray>Showing " + MAX_OFFERS_SHOWN + " of " + offers.size() + " offers")
+                    : List.of();
+            pane.addItem(new GuiItem(GuiItems.named(Material.GOLD_INGOT,
+                    "<gold>Balance: <white>" + balance + " credits", balanceLore), gui.plugin()),
+                    4, footerRow);
+            pane.addItem(new GuiItem(GuiItems.named(Material.BARRIER, "<red>Close"),
+                    event -> player.closeInventory(), gui.plugin()), 8, footerRow);
+
+            GuiProtection.readOnly(chest, () -> gui.eligible(player), rows);
+            chest.setOnClose(event -> gui.unregister(player, menuToken));
+            chest.addPane(Slot.fromXY(0, 0), pane);
+            chest.show(player);
+        } catch (RuntimeException e) {
+            gui.unregister(player, menuToken);
+            throw e;
         }
-
-        int footerRow = rows - 1;
-        pane.addItem(new GuiItem(GuiItems.named(Material.GOLD_INGOT,
-                "<gold>Balance: <white>" + balance + " credits"), gui.plugin()), 4, footerRow);
-        pane.addItem(new GuiItem(GuiItems.named(Material.BARRIER, "<red>Close"),
-                event -> player.closeInventory(), gui.plugin()), 8, footerRow);
-
-        GuiProtection.readOnly(chest, () -> gui.eligible(player), rows);
-        chest.setOnClose(event -> gui.unregister(player, menuToken));
-        chest.addPane(Slot.fromXY(0, 0), pane);
-        chest.show(player);
     }
 
     private void onBuy(String offerId) {

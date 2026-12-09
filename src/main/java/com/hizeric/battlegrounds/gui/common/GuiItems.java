@@ -1,7 +1,9 @@
 package com.hizeric.battlegrounds.gui.common;
 
+import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Material;
+import org.bukkit.inventory.ItemFlag;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 
@@ -20,34 +22,41 @@ public final class GuiItems {
         ItemStack stack = new ItemStack(material);
         ItemMeta meta = stack.getItemMeta();
         if (meta != null) {
-            if (name != null) meta.displayName(MINI.deserialize(name));
-            if (lore != null && !lore.isEmpty()) {
-                List<net.kyori.adventure.text.Component> lines = new ArrayList<>();
-                for (String line : lore) lines.add(MINI.deserialize(line));
-                meta.lore(lines);
-            }
+            applyMeta(meta, name, lore);
             stack.setItemMeta(meta);
         }
         return stack;
     }
 
     public static ItemStack named(Material material, String name) {
-        return named(material, name, List.of());
+        ItemStack stack = new ItemStack(material);
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            if (name != null) meta.displayName(MINI.deserialize(name));
+            stack.setItemMeta(meta);
+        }
+        return stack;
     }
 
-    /** Clone with display name/lore applied (the source stack is never mutated). */
+    /** Clone with display name/lore applied and vanilla stat noise hidden (source is never mutated). */
     public static ItemStack display(ItemStack source, String name, List<String> lore) {
         ItemStack stack = source.clone();
         ItemMeta meta = stack.getItemMeta();
         if (meta != null) {
-            if (name != null) meta.displayName(MINI.deserialize(name));
-            if (lore != null && !lore.isEmpty()) {
-                List<net.kyori.adventure.text.Component> lines = new ArrayList<>();
-                for (String line : lore) lines.add(MINI.deserialize(line));
-                meta.lore(lines);
-            }
+            meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES, ItemFlag.HIDE_ENCHANTS,
+                    ItemFlag.HIDE_UNBREAKABLE);
+            applyMeta(meta, name, lore);
             stack.setItemMeta(meta);
         }
         return stack;
+    }
+
+    private static void applyMeta(ItemMeta meta, String name, List<String> lore) {
+        if (name != null) meta.displayName(MINI.deserialize(name));
+        if (lore != null && !lore.isEmpty()) {
+            List<Component> lines = new ArrayList<>(lore.size());
+            for (String line : lore) lines.add(MINI.deserialize(line));
+            meta.lore(lines);
+        }
     }
 }
