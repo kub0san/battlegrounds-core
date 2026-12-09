@@ -3,12 +3,17 @@ package com.hizeric.battlegrounds.arena;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
 import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.util.BlockKey;
-import net.kyori.adventure.text.minimessage.MiniMessage;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.event.Cancellable;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockBurnEvent;
@@ -24,24 +29,38 @@ import org.bukkit.event.block.BlockPhysicsEvent;
 import org.bukkit.event.block.BlockPistonExtendEvent;
 import org.bukkit.event.block.BlockPistonRetractEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.BlockRedstoneEvent;
 import org.bukkit.event.block.BlockSpreadEvent;
 import org.bukkit.event.block.EntityBlockFormEvent;
+import org.bukkit.event.block.FluidLevelChangeEvent;
 import org.bukkit.event.block.LeavesDecayEvent;
-import org.bukkit.event.block.SpongeAbsorbEvent;
 import org.bukkit.event.block.SignChangeEvent;
+import org.bukkit.event.block.SpongeAbsorbEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.hanging.HangingBreakByEntityEvent;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.event.hanging.HangingBreakEvent;
+import org.bukkit.event.player.PlayerArmorStandManipulateEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.event.world.StructureGrowEvent;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 
 /**
  * Keeps the captured arena structure immutable while player-placed blocks stay breakable, and
@@ -50,12 +69,19 @@ import java.util.function.Supplier;
  * <p>Two independent gates:</p>
  * <ul>
  *   <li><b>Normal protection</b> (config toggle, admin bypass): captured non-air blocks cannot be
- *       broken or exploded, environmental changes to captured cells and sign edits are cancelled,
- *       and automated inventory transfers inside the footprint are blocked; player-placed
- *       overrides stay breakable.</li>
- *   <li><b>Restore freeze</b> (always on, no bypass): while the snapshot is being reconciled and
- *       verified, nothing inside the pinned region may change.</li>
+ *       broken, burnt, exploded, flooded away, scooped, pushed or otherwise destroyed; captured
+ *       furniture entities cannot be damaged or altered; player-placed overrides stay breakable.
+ *       Decisions run at {@code HIGH} so the last word is ours; bookkeeping runs at
+ *       {@code MONITOR}, after every other plugin has had its say, so another plugin cancelling an
+ *       event can never leave a stale "player placed this" marker behind.</li>
+ *   <li><b>Restore freeze</b> (always on, no bypass): while the snapshot is being reconciled, a
+ *       dedicated listener is registered at {@code HIGHEST} and cancels every mutation inside the
+ *       pinned region. It exists only for the duration of the restore: the high-frequency events it
+ *       needs (physics, movement) cost nothing the rest of the time.</li>
  * </ul>
+ *
+ * <p>When an {@link ArenaIntegrity} is attached, the first allowed change inside the active region
+ * marks the arena dirty, which is what makes a crash mid-round detectable on the next boot.</p>
  */
 public final class ArenaProtection implements Listener {
 
@@ -69,15 +95,31 @@ public final class ArenaProtection implements Listener {
 
     private final Supplier<PluginSettings> settings;
     private final Supplier<ArenaRegion> activeRegion;
+    private final Plugin plugin; // may be null in tests using the 2-arg constructor
     /** Captured coordinates currently holding a player block. Never persisted; cleared on restore. */
     private final Set<Long> playerPlaced = ConcurrentHashMap.newKeySet();
     private volatile CapturedBlockProvider capturedAt = (x, y, z) -> false;
     private volatile boolean restoreInProgress;
     private volatile ArenaRegion restoreRegion;
+    private Freeze freeze;
+    private ArenaIntegrity integrity;
+    private Supplier<String> activeMapId = () -> null;
 
     public ArenaProtection(Supplier<PluginSettings> settings, Supplier<ArenaRegion> activeRegion) {
+        this(settings, activeRegion, null);
+    }
+
+    public ArenaProtection(Supplier<PluginSettings> settings, Supplier<ArenaRegion> activeRegion,
+                           Plugin plugin) {
         this.settings = settings;
         this.activeRegion = activeRegion;
+        this.plugin = plugin;
+    }
+
+    /** Lets protection mark the arena dirty on the first allowed change inside the active region. */
+    public void attachIntegrity(ArenaIntegrity integrity, Supplier<String> activeMapId) {
+        this.integrity = integrity;
+        this.activeMapId = activeMapId == null ? () -> null : activeMapId;
     }
 
     /** Repoints protection at a snapshot and clears player overrides (after a restore/reload). */
@@ -85,18 +127,24 @@ public final class ArenaProtection implements Listener {
         playerPlaced.clear();
         this.capturedAt = snapshot == null
                 ? (x, y, z) -> false
-                : (x, y, z) -> !ArenaSnapshot.isAir(snapshot.stateAt(x, y, z));
+                : snapshot::isSolidAt;
+    }
+
+    public void clearPlayerPlaced() {
+        playerPlaced.clear();
     }
 
     /**
      * Freezes arena mutations for the whole restore/verification window. Deliberately independent
-     * of the protection toggle and the admin bypass.
+     * of the protection toggle and the admin bypass. Main thread only.
      */
     public void setRestoreInProgress(boolean inProgress, ArenaRegion region) {
         if (inProgress) {
             this.restoreRegion = region;
             this.restoreInProgress = true;
+            startFreeze();
         } else {
+            stopFreeze();
             this.restoreInProgress = false;
             this.restoreRegion = null;
         }
@@ -111,6 +159,27 @@ public final class ArenaProtection implements Listener {
         return restoreInProgress ? restoreRegion : null;
     }
 
+    private void startFreeze() {
+        if (freeze != null) return;
+        try {
+            // Prefer the injected plugin: getProvidingPlugin depends on classloader ownership
+            // and silently fails under test classloaders, which would leave restores unfrozen.
+            Plugin owner = plugin != null ? plugin : JavaPlugin.getProvidingPlugin(ArenaProtection.class);
+            freeze = new Freeze();
+            Bukkit.getPluginManager().registerEvents(freeze, owner);
+        } catch (RuntimeException e) {
+            freeze = null;
+            Bukkit.getLogger().log(Level.SEVERE, "Could not register the arena restore freeze; the "
+                    + "restore's verification rounds are the only protection against interference.", e);
+        }
+    }
+
+    private void stopFreeze() {
+        if (freeze == null) return;
+        HandlerList.unregisterAll(freeze);
+        freeze = null;
+    }
+
     // ------------------------------------------------------------------ decisions
 
     private boolean protectionEnabled() {
@@ -118,21 +187,16 @@ public final class ArenaProtection implements Listener {
         return current != null && current.protectionEnabled();
     }
 
-    private ArenaRegion eventRegion() {
-        ArenaRegion pinned = restoreRegion;
-        return restoreInProgress && pinned != null ? pinned : activeRegion.get();
+    private ArenaRegion region() {
+        return activeRegion.get();
     }
 
     private boolean isProtectedAt(int x, int y, int z) {
         return capturedAt.isCapturedAt(x, y, z) && !playerPlaced.contains(BlockKey.pack(x, y, z));
     }
 
-    private boolean cancelBreak(int x, int y, int z, boolean adminBypass) {
-        return protectionEnabled() && !adminBypass && isProtectedAt(x, y, z);
-    }
-
-    private static boolean bypass(Player player) {
-        return player.hasPermission("battlegrounds.admin");
+    private boolean isProtectedBlock(ArenaRegion region, Block block) {
+        return inside(region, block) && isProtectedAt(block.getX(), block.getY(), block.getZ());
     }
 
     private static boolean inside(ArenaRegion region, Block block) {
@@ -140,343 +204,584 @@ public final class ArenaProtection implements Listener {
                 && region.containsBlock(block.getWorld(), block.getX(), block.getY(), block.getZ());
     }
 
-    private boolean isProtectedBlock(ArenaRegion region, Block block) {
-        return inside(region, block) && isProtectedAt(block.getX(), block.getY(), block.getZ());
+    private static boolean bypass(Player player) {
+        return player.hasPermission("battlegrounds.admin");
     }
 
-    // ------------------------------------------------------------------ handlers
+    private boolean isProtectedFurniture(Entity entity) {
+        if (!protectionEnabled() || !EntitySweeper.isFurniture(entity)) return false;
+        ArenaRegion region = region();
+        if (region == null) return false;
+        Location at = entity.getLocation();
+        return region.containsBlock(at.getWorld(), at.getBlockX(), at.getBlockY(), at.getBlockZ());
+    }
 
-    @EventHandler(ignoreCancelled = true)
+    private void touch(ArenaRegion region, Block block) {
+        if (integrity == null || !inside(region, block)) return;
+        String id = activeMapId.get();
+        if (id != null) integrity.markDirty(id);
+    }
+
+    private void forget(ArenaRegion region, Block block) {
+        if (inside(region, block)) playerPlaced.remove(BlockKey.pack(block.getX(), block.getY(), block.getZ()));
+    }
+
+    // ------------------------------------------------------------------ block decisions (HIGH)
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onBreak(BlockBreakEvent event) {
-        ArenaRegion region = eventRegion();
         Block block = event.getBlock();
+        ArenaRegion region = region();
         if (!inside(region, block)) return;
-        int x = block.getX(), y = block.getY(), z = block.getZ();
-        if (restoreInProgress || cancelBreak(x, y, z, bypass(event.getPlayer()))) {
+        if (protectionEnabled() && !bypass(event.getPlayer())
+                && isProtectedAt(block.getX(), block.getY(), block.getZ())) {
             event.setCancelled(true);
-            event.getPlayer().sendMessage(MiniMessage.miniMessage().deserialize(PROTECTION_MESSAGE));
-            return;
-        }
-        if (!isProtectedAt(x, y, z)) {
-            // A player block on a captured coordinate is destructible; once it is gone the
-            // coordinate is structure again.
-            playerPlaced.remove(BlockKey.pack(x, y, z));
+            event.getPlayer().sendRichMessage(PROTECTION_MESSAGE);
         }
     }
 
-    @EventHandler(ignoreCancelled = true)
-    public void onPlace(BlockPlaceEvent event) {
-        ArenaRegion region = eventRegion();
-        Block block = event.getBlock();
-        if (!inside(region, block)) return;
-        if (restoreInProgress) {
-            event.setCancelled(true);
-            return;
-        }
-        int x = block.getX(), y = block.getY(), z = block.getZ();
-        if (capturedAt.isCapturedAt(x, y, z)) playerPlaced.add(BlockKey.pack(x, y, z));
-    }
-
-    @EventHandler(ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onFluidReplace(BlockFromToEvent event) {
-        ArenaRegion region = eventRegion();
-        Block from = event.getBlock();
-        Block to = event.getToBlock();
-        if (restoreInProgress && (inside(region, from) || inside(region, to))) {
-            event.setCancelled(true);
-            return;
-        }
-        if (!restoreInProgress && protectionEnabled()
-                && (isProtectedBlock(region, to) || isProtectedBlock(region, from))) {
-            event.setCancelled(true);
-            return;
-        }
-        if (!inside(region, to)) return;
-        playerPlaced.remove(BlockKey.pack(to.getX(), to.getY(), to.getZ()));
+        // Flowing water and lava destroy torches, rails, redstone and carpets: protect them.
+        if (protectionEnabled() && isProtectedBlock(region(), event.getToBlock())) event.setCancelled(true);
     }
 
-    @EventHandler(ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onBurn(BlockBurnEvent event) {
-        ArenaRegion region = eventRegion();
-        Block block = event.getBlock();
-        if (restoreInProgress && inside(region, block)) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onFade(BlockFadeEvent event) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onLeavesDecay(LeavesDecayEvent event) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    // Environmental drift on captured structure (the rewrite only kept these in the restore
+    // freeze; normal mode must cancel them too, as the old protection did).
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onGrow(BlockGrowEvent event) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onForm(BlockFormEvent event) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onSpread(BlockSpreadEvent event) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onIgnite(BlockIgniteEvent event) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onFluidLevel(FluidLevelChangeEvent event) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onDispense(BlockDispenseEvent event) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onEntityBlockForm(EntityBlockFormEvent event) {
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onFertilize(BlockFertilizeEvent event) {
+        if (!protectionEnabled()) return;
+        ArenaRegion region = region();
+        if (region == null) return;
+        if (isProtectedBlock(region, event.getBlock())) {
             event.setCancelled(true);
             return;
         }
-        if (isProtectedBlock(region, block)) {
-            if (protectionEnabled()) event.setCancelled(true);
-            return;
-        }
-        if (inside(region, block)) {
-            playerPlaced.remove(BlockKey.pack(block.getX(), block.getY(), block.getZ()));
+        for (BlockState state : event.getBlocks()) {
+            if (isProtectedBlock(region, state.getBlock())) {
+                event.setCancelled(true);
+                return;
+            }
         }
     }
 
-    @EventHandler(ignoreCancelled = true)
-    public void onExplode(BlockExplodeEvent event) {
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onSpongeAbsorb(SpongeAbsorbEvent event) {
+        if (!protectionEnabled()) return;
+        ArenaRegion region = region();
+        if (region == null) return;
+        if (isProtectedBlock(region, event.getBlock())) {
+            event.setCancelled(true);
+            return;
+        }
+        for (BlockState state : event.getBlocks()) {
+            if (isProtectedBlock(region, state.getBlock())) {
+                event.setCancelled(true);
+                return;
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onStructureGrow(StructureGrowEvent event) {
+        if (!protectionEnabled()) return;
+        ArenaRegion region = region();
+        if (region == null) return;
+        if (isProtectedBlock(region, event.getLocation().getBlock())) {
+            event.setCancelled(true);
+            return;
+        }
+        for (BlockState state : event.getBlocks()) {
+            if (isProtectedBlock(region, state.getBlock())) {
+                event.setCancelled(true);
+                return;
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onEntityChangeBlock(EntityChangeBlockEvent event) {
+        // Endermen, ravagers, withers and landing falling blocks.
+        if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onBucketFill(PlayerBucketFillEvent event) {
+        // Scooping captured water or lava out of the structure destroys it.
+        if (!protectionEnabled() || bypass(event.getPlayer())) return;
+        if (isProtectedBlock(region(), event.getBlock())) {
+            event.setCancelled(true);
+            event.getPlayer().sendRichMessage(PROTECTION_MESSAGE);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent event) {
         keepDestructible(event.blockList());
     }
 
-    @EventHandler(ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onEntityExplode(EntityExplodeEvent event) {
         keepDestructible(event.blockList());
     }
 
-    @EventHandler(ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPistonExtend(BlockPistonExtendEvent event) {
-        ArenaRegion region = eventRegion();
-        if (restoreInProgress && pistonTouchesArena(region, event.getBlock(),
-                event.getBlocks(), event.getDirection(), false)) {
-            event.setCancelled(true);
-            return;
-        }
-        if (movesProtectedStructure(region, event.getBlock(), event.getBlocks(),
-                event.getDirection(), false)) event.setCancelled(true);
+        if (disturbsCaptured(event.getBlock(), event.getBlocks(), event.getDirection())) event.setCancelled(true);
     }
 
-    @EventHandler(ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPistonRetract(BlockPistonRetractEvent event) {
-        ArenaRegion region = eventRegion();
-        if (restoreInProgress && pistonTouchesArena(region, event.getBlock(),
-                event.getBlocks(), event.getDirection(), true)) {
+        if (disturbsCaptured(event.getBlock(), event.getBlocks(), event.getDirection().getOppositeFace())) {
             event.setCancelled(true);
-            return;
         }
-        if (movesProtectedStructure(region, event.getBlock(), event.getBlocks(),
-                event.getDirection(), true)) event.setCancelled(true);
     }
 
-    private static boolean pistonTouchesArena(ArenaRegion region, Block piston,
-                                              List<Block> blocks, BlockFace direction, boolean retract) {
+    /** Strips captured blocks out of an explosion's block list. */
+    private void keepDestructible(List<Block> blocks) {
+        if (blocks.isEmpty() || !protectionEnabled()) return;
+        ArenaRegion region = region();
+        if (region == null) return;
+        Iterator<Block> it = blocks.iterator();
+        while (it.hasNext()) {
+            if (isProtectedBlock(region, it.next())) it.remove();
+        }
+    }
+
+    /**
+     * True when a piston would move a captured block, or push into one (a moved block's
+     * destination cell holding captured structure, e.g. a torch, would be destroyed).
+     */
+    private boolean disturbsCaptured(Block piston, List<Block> moved, BlockFace movement) {
+        if (!protectionEnabled()) return false;
+        ArenaRegion region = region();
         if (region == null) return false;
-        if (inside(region, piston)) return true;
-        BlockFace movement = retract ? direction.getOppositeFace() : direction;
-        for (Block block : blocks) {
-            if (inside(region, block) || inside(region, block.getRelative(movement))) return true;
-        }
-        return false;
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onPlayerMove(PlayerMoveEvent event) {
-        if (!restoreInProgress) return;
-        ArenaRegion region = eventRegion();
-        if (region == null || event.getTo() == null) return;
-        if (!region.containsHorizontal(event.getFrom()) && region.containsHorizontal(event.getTo())) {
-            event.setCancelled(true);
-        }
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onPlayerTeleport(PlayerTeleportEvent event) {
-        if (!restoreInProgress) return;
-        ArenaRegion region = eventRegion();
-        if (region == null || event.getTo() == null) return;
-        if (!region.containsHorizontal(event.getFrom()) && region.containsHorizontal(event.getTo())) {
-            event.setCancelled(true);
-        }
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onPhysics(BlockPhysicsEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onGrow(BlockGrowEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onForm(BlockFormEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onFade(BlockFadeEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onSpread(BlockSpreadEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onLeavesDecay(LeavesDecayEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onIgnite(BlockIgniteEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onEntityChangeBlock(EntityChangeBlockEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onBucketEmpty(PlayerBucketEmptyEvent event) {
-        cancelMutation(event, event.getBlock(), event.getBlockClicked());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onBucketFill(PlayerBucketFillEvent event) {
-        cancelMutation(event, event.getBlock(), event.getBlockClicked());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onDispense(BlockDispenseEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onEntityBlockForm(EntityBlockFormEvent event) {
-        cancelMutation(event, event.getBlock());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onFertilize(BlockFertilizeEvent event) {
-        cancelMutation(event, event.getBlock(), event.getBlocks());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onSpongeAbsorb(SpongeAbsorbEvent event) {
-        cancelMutation(event, event.getBlock(), event.getBlocks());
-    }
-
-    /**
-     * Sign text is block-entity state outside the snapshot: editing a captured sign would
-     * survive regeneration. Cancel edits on protected signs (admins bypass in normal mode;
-     * the restore freeze has no bypass).
-     */
-    @EventHandler(ignoreCancelled = true)
-    public void onSignChange(SignChangeEvent event) {
-        ArenaRegion region = eventRegion();
-        Block block = event.getBlock();
-        if (restoreInProgress) {
-            if (inside(region, block)) event.setCancelled(true);
-            return;
-        }
-        if (protectionEnabled() && isProtectedBlock(region, block) && !bypass(event.getPlayer())) {
-            event.setCancelled(true);
-        }
-    }
-
-    /**
-     * Automated transfers (hoppers) move items without any inventory-open event. Their
-     * contents are outside the snapshot, so transfers touching the footprint are cancelled
-     * during rounds and freezes alike.
-     */
-    @EventHandler(ignoreCancelled = true)
-    public void onInventoryMove(InventoryMoveItemEvent event) {
-        if (!restoreInProgress && !protectionEnabled()) return;
-        ArenaRegion region = eventRegion();
-        if (inventoryInside(event.getSource(), region)
-                || inventoryInside(event.getDestination(), region)) {
-            event.setCancelled(true);
-        }
-    }
-
-    private static boolean inventoryInside(org.bukkit.inventory.Inventory inventory,
-                                           ArenaRegion region) {
-        if (inventory == null || region == null) return false;
-        org.bukkit.Location at = inventory.getLocation();
-        return at != null && region.contains(at);
-    }
-
-    /**
-     * Freeze: cancel any mutation touching the pinned footprint. Normal protection: cancel
-     * mutations whose target cell is captured structure (growth, spread, fading, buckets,
-     * entity changes), so the captured arena cannot drift during a round. Player-overridden
-     * cells stay changeable in normal mode.
-     */
-    private void cancelMutation(org.bukkit.event.Cancellable event, Block... blocks) {
-        ArenaRegion region = eventRegion();
-        if (restoreInProgress) {
-            for (Block block : blocks) {
-                if (block != null && inside(region, block)) {
-                    event.setCancelled(true);
-                    return;
-                }
-            }
-        } else if (protectionEnabled()) {
-            for (Block block : blocks) {
-                if (block != null && isProtectedBlock(region, block)) {
-                    event.setCancelled(true);
-                    return;
-                }
-            }
-        }
-    }
-
-    private void cancelMutation(org.bukkit.event.Cancellable event, Block block,
-                                       List<BlockState> states) {
-        ArenaRegion region = eventRegion();
-        if (restoreInProgress) {
-            if (inside(region, block)) {
-                event.setCancelled(true);
-                return;
-            }
-            for (BlockState state : states) {
-                if (inside(region, state.getBlock())) {
-                    event.setCancelled(true);
-                    return;
-                }
-            }
-        } else if (protectionEnabled()) {
-            if (isProtectedBlock(region, block)) {
-                event.setCancelled(true);
-                return;
-            }
-            for (BlockState state : states) {
-                if (isProtectedBlock(region, state.getBlock())) {
-                    event.setCancelled(true);
-                    return;
-                }
-            }
-        }
-    }
-
-    /**
-     * Normal protection for pistons: cancel when the piston, a moved block, or a moved block's
-     * destination is protected structure. Checking only sources lets a piston outside the arena
-     * shove blocks into (or pull them out of) the captured footprint.
-     */
-    private boolean movesProtectedStructure(ArenaRegion region, Block piston,
-                                            List<Block> blocks, BlockFace direction,
-                                            boolean retract) {
-        if (!protectionEnabled() || region == null) return false;
-        if (isProtectedBlock(region, piston)) return true;
-        BlockFace movement = retract ? direction.getOppositeFace() : direction;
-        for (Block block : blocks) {
-            if (isProtectedBlock(region, block)) return true;
-            Block destination = block.getRelative(movement);
-            if (inside(region, destination)
-                    && isProtectedAt(destination.getX(), destination.getY(), destination.getZ())) {
+        for (Block block : moved) {
+            if (isProtectedBlock(region, block) || isProtectedBlock(region, block.getRelative(movement))) {
                 return true;
             }
         }
         return false;
     }
 
-    /** Strips captured blocks out of an explosion's block list, drops overrides for the rest. */
-    private void keepDestructible(List<Block> blocks) {
+    // ------------------------------------------------------------------ furniture (HIGH)
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onFurnitureDamage(EntityDamageEvent event) {
+        if (!isProtectedFurniture(event.getEntity())) return;
+        if (event instanceof EntityDamageByEntityEvent byEntity
+                && byEntity.getDamager() instanceof Player player && bypass(player)) {
+            return;
+        }
+        event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onFurnitureBreak(HangingBreakEvent event) {
+        if (!isProtectedFurniture(event.getEntity())) return;
+        if (event instanceof HangingBreakByEntityEvent byEntity
+                && byEntity.getRemover() instanceof Player player && bypass(player)) {
+            return;
+        }
+        event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onFurnitureInteract(PlayerInteractEntityEvent event) {
+        if (isProtectedFurniture(event.getRightClicked()) && !bypass(event.getPlayer())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onArmorStandManipulate(PlayerArmorStandManipulateEvent event) {
+        if (isProtectedFurniture(event.getRightClicked()) && !bypass(event.getPlayer())) event.setCancelled(true);
+    }
+
+    // Sign text and container contents are block-entity state: the rewrite dropped these two
+    // handlers from the old protection, which would let sign edits and hoppers drain captured
+    // state mid-round. Restored here, covering both normal protection and the restore freeze.
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onSignChange(SignChangeEvent event) {
+        Block block = event.getBlock();
+        if (isRestoreInProgress()) {
+            if (inside(restoreRegion, block)) event.setCancelled(true);
+            return;
+        }
+        if (protectionEnabled() && isProtectedBlock(region(), block) && !bypass(event.getPlayer())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onInventoryMove(InventoryMoveItemEvent event) {
+        if (!isRestoreInProgress() && !protectionEnabled()) return;
+        ArenaRegion frozen = restoreRegion;
+        if (inventoryInside(event.getSource(), frozen) || inventoryInside(event.getDestination(), frozen)
+                || inventoryInside(event.getSource(), region())
+                || inventoryInside(event.getDestination(), region())) {
+            event.setCancelled(true);
+        }
+    }
+
+    private static boolean inventoryInside(org.bukkit.inventory.Inventory inventory, ArenaRegion region) {
+        if (inventory == null || region == null) return false;
+        Location at = inventory.getLocation();
+        return at != null && region.contains(at);
+    }
+
+    // ------------------------------------------------------------------ bookkeeping (MONITOR)
+    // Runs after every other plugin: only changes that really happened are recorded.
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlaceCommitted(BlockPlaceEvent event) {
+        Block block = event.getBlock();
+        ArenaRegion region = region();
+        if (!inside(region, block)) return;
+        touch(region, block);
+        if (capturedAt.isCapturedAt(block.getX(), block.getY(), block.getZ())) {
+            playerPlaced.add(BlockKey.pack(block.getX(), block.getY(), block.getZ()));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBreakCommitted(BlockBreakEvent event) {
+        ArenaRegion region = region();
+        touch(region, event.getBlock());
+        // Once a player block is gone the coordinate is structure again.
+        forget(region, event.getBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onFluidCommitted(BlockFromToEvent event) {
+        ArenaRegion region = region();
+        touch(region, event.getToBlock());
+        forget(region, event.getToBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBurnCommitted(BlockBurnEvent event) {
+        ArenaRegion region = region();
+        touch(region, event.getBlock());
+        forget(region, event.getBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockExplodeCommitted(BlockExplodeEvent event) {
+        committedBlocks(event.blockList());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityExplodeCommitted(EntityExplodeEvent event) {
+        committedBlocks(event.blockList());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBucketEmptyCommitted(PlayerBucketEmptyEvent event) {
+        touch(region(), event.getBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBucketFillCommitted(PlayerBucketFillEvent event) {
+        touch(region(), event.getBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityChangeBlockCommitted(EntityChangeBlockEvent event) {
+        ArenaRegion region = region();
+        touch(region, event.getBlock());
+        forget(region, event.getBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonCommitted(BlockPistonExtendEvent event) {
+        touch(region(), event.getBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonRetractCommitted(BlockPistonRetractEvent event) {
+        touch(region(), event.getBlock());
+    }
+
+    private void committedBlocks(List<Block> blocks) {
         if (blocks.isEmpty()) return;
-        ArenaRegion region = eventRegion();
-        boolean enabled = protectionEnabled();
-        Iterator<Block> it = blocks.iterator();
-        while (it.hasNext()) {
-            Block block = it.next();
-            if (restoreInProgress && inside(region, block)) {
-                it.remove();
-            } else if (isProtectedBlock(region, block)) {
-                if (enabled) it.remove();
-            } else if (inside(region, block)) {
-                playerPlaced.remove(BlockKey.pack(block.getX(), block.getY(), block.getZ()));
+        ArenaRegion region = region();
+        for (Block block : blocks) {
+            touch(region, block);
+            forget(region, block);
+        }
+    }
+
+    // ------------------------------------------------------------------ restore freeze
+
+    /**
+     * Cancels every mutation and every entry inside the pinned region. Registered only while a
+     * restore runs, at the highest priority so nothing re-enables a change after it.
+     */
+    public final class Freeze implements Listener {
+
+        private ArenaRegion pinned() {
+            ArenaRegion pinned = restoreRegion;
+            return restoreInProgress && pinned != null ? pinned : null;
+        }
+
+        private boolean touches(Block... blocks) {
+            ArenaRegion region = pinned();
+            if (region == null) return false;
+            for (Block block : blocks) {
+                if (block != null && inside(region, block)) return true;
             }
+            return false;
+        }
+
+        private void cancelIfInside(Cancellable event, Block... blocks) {
+            if (touches(blocks)) event.setCancelled(true);
+        }
+
+        private void cancelIfInside(Cancellable event, Block block, List<BlockState> states) {
+            ArenaRegion region = pinned();
+            if (region == null) return;
+            boolean hit = inside(region, block);
+            for (int i = 0; !hit && i < states.size(); i++) hit = inside(region, states.get(i).getBlock());
+            if (hit) event.setCancelled(true);
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onBreak(BlockBreakEvent event) {
+            if (touches(event.getBlock())) {
+                event.setCancelled(true);
+                event.getPlayer().sendRichMessage(PROTECTION_MESSAGE);
+            }
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onPlace(BlockPlaceEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onFluid(BlockFromToEvent event) {
+            cancelIfInside(event, event.getBlock(), event.getToBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onFluidLevel(FluidLevelChangeEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onBurn(BlockBurnEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onBlockExplode(BlockExplodeEvent event) {
+            stripInside(event.blockList());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onEntityExplode(EntityExplodeEvent event) {
+            stripInside(event.blockList());
+        }
+
+        private void stripInside(List<Block> blocks) {
+            ArenaRegion region = pinned();
+            if (region == null || blocks.isEmpty()) return;
+            blocks.removeIf(block -> inside(region, block));
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onPistonExtend(BlockPistonExtendEvent event) {
+            if (pistonTouchesArena(event.getBlock(), event.getBlocks(), event.getDirection())) {
+                event.setCancelled(true);
+            }
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onPistonRetract(BlockPistonRetractEvent event) {
+            if (pistonTouchesArena(event.getBlock(), event.getBlocks(), event.getDirection().getOppositeFace())) {
+                event.setCancelled(true);
+            }
+        }
+
+        private boolean pistonTouchesArena(Block piston, List<Block> blocks, BlockFace movement) {
+            ArenaRegion region = pinned();
+            if (region == null) return false;
+            if (inside(region, piston) || inside(region, piston.getRelative(movement))) return true;
+            for (Block block : blocks) {
+                if (inside(region, block) || inside(region, block.getRelative(movement))) return true;
+            }
+            return false;
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onPhysics(BlockPhysicsEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onRedstone(BlockRedstoneEvent event) {
+            // Not cancellable: pinning the current to its old value freezes clocks and circuits.
+            if (touches(event.getBlock())) event.setNewCurrent(event.getOldCurrent());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onGrow(BlockGrowEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onForm(BlockFormEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onFade(BlockFadeEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onSpread(BlockSpreadEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onLeavesDecay(LeavesDecayEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onIgnite(BlockIgniteEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onEntityChangeBlock(EntityChangeBlockEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onBucketEmpty(PlayerBucketEmptyEvent event) {
+            cancelIfInside(event, event.getBlock(), event.getBlockClicked());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onBucketFill(PlayerBucketFillEvent event) {
+            cancelIfInside(event, event.getBlock(), event.getBlockClicked());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onDispense(BlockDispenseEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onEntityBlockForm(EntityBlockFormEvent event) {
+            cancelIfInside(event, event.getBlock());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onFertilize(BlockFertilizeEvent event) {
+            cancelIfInside(event, event.getBlock(), event.getBlocks());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onSpongeAbsorb(SpongeAbsorbEvent event) {
+            cancelIfInside(event, event.getBlock(), event.getBlocks());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onStructureGrow(StructureGrowEvent event) {
+            cancelIfInside(event, event.getLocation().getBlock(), event.getBlocks());
+        }
+
+        // ---- people: nobody may walk into the footprint while it is being rebuilt
+
+        @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+        public void onPlayerMove(PlayerMoveEvent event) {
+            ArenaRegion region = pinned();
+            if (region == null || event.getTo() == null) return;
+            if (!region.containsHorizontal(event.getFrom()) && region.containsHorizontal(event.getTo())) {
+                event.setCancelled(true);
+            }
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+        public void onPlayerTeleport(PlayerTeleportEvent event) {
+            ArenaRegion region = pinned();
+            if (region == null) return;
+            if (!region.containsHorizontal(event.getFrom()) && region.containsHorizontal(event.getTo())) {
+                event.setCancelled(true);
+            }
+        }
+
+        /** A player who logs in inside the footprint was never evacuated: move them out now. */
+        @EventHandler(priority = EventPriority.MONITOR)
+        public void onJoin(PlayerJoinEvent event) {
+            ArenaRegion region = pinned();
+            Player player = event.getPlayer();
+            if (region == null || !region.containsHorizontal(player.getLocation())) return;
+            Location destination = ArenaEvacuation.safeDestination(region, null, player.getWorld());
+            if (destination != null) player.teleportAsync(destination);
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void onRespawn(PlayerRespawnEvent event) {
+            ArenaRegion region = pinned();
+            Location target = event.getRespawnLocation();
+            if (region == null || !region.containsHorizontal(target)) return;
+            Location destination = ArenaEvacuation.safeDestination(region, null, target.getWorld());
+            if (destination != null) event.setRespawnLocation(destination);
         }
     }
 }

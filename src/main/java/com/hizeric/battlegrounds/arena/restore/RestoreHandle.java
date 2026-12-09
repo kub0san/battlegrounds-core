@@ -19,8 +19,13 @@ public interface RestoreHandle {
     /** True when the last restore failed or could not be verified. */
     boolean restoreFailed();
 
-    /** 0..100 verified progress; a failed restore never reports 100. */
+    /** 0..100 progress; only a verified restore ever reports 100. */
     int progressPercent();
 
     void cancel();
+
+    /** Details of the most recent finished restore, or null when none finished yet. */
+    default RestoreResult lastResult() {
+        return null;
+    }
 }

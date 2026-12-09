@@ -102,12 +102,12 @@ class ArenaSnapshotCodecTest {
     // ------------------------------------------------------------------ helpers
 
     private static ArenaSnapshot twoChunkSnapshot() {
-        int[] firstChunk = new int[16];
+        short[] firstChunk = new short[16];
         firstChunk[0] = 1; // stone at (0, 60, 0), air elsewhere
-        return new ArenaSnapshot("default", "world", 0, 60, 0, 16, 60, 0, 1L,
+        return ArenaSnapshot.of("default", "world", 0, 60, 0, 16, 60, 0, 1L,
                 List.of("minecraft:air", "minecraft:stone"),
                 Map.of(new ArenaSnapshot.ChunkPos(0, 0), firstChunk,
-                        new ArenaSnapshot.ChunkPos(1, 0), new int[]{0}));
+                        new ArenaSnapshot.ChunkPos(1, 0), new short[]{0}), List.of());
     }
 
     /** Header declares a 2x1x1 region so a chunk must carry two cells. */
@@ -131,8 +131,7 @@ class ArenaSnapshotCodecTest {
         writeHeader(out);
         out.writeInt(1);
         writeChunk(out, 0, 0, 2, 2, 0, 1);
-        writeVarInt(out, 0);
-        writeVarInt(out, 1);
+        if (ArenaSnapshotCodec.FORMAT_VERSION >= 2) out.writeInt(0); // block entity count
     }
 
     private static void writeChunk(DataOutputStream out, int x, int z, int cells,

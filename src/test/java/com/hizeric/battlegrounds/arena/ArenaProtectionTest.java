@@ -50,7 +50,7 @@ class ArenaProtectionTest {
         region = new ArenaRegion(world.getUID(), world.getName(),
                 new BlockPosition(0, 60, 0), new BlockPosition(15, 70, 15));
         settings = new SettingsHolder(PluginSettings.defaults());
-        protection = new ArenaProtection(settings::get, () -> region);
+        protection = new ArenaProtection(settings::get, () -> region, plugin);
         server.getPluginManager().registerEvents(protection, plugin);
         protection.reload(snapshotWith("minecraft:stone", 1, 61, 1));
     }
@@ -221,10 +221,10 @@ class ArenaProtectionTest {
     }
 
     private ArenaSnapshot snapshotWith(String state, int x, int y, int z) {
-        int[] cells = new int[16 * 11 * 16];
+        short[] cells = new short[16 * 11 * 16];
         int offset = ((y - 60) * 16 + z) * 16 + x;
         cells[offset] = 1;
-        return new ArenaSnapshot("default", world.getUID().toString(), 0, 60, 0, 15, 70, 15, 1L,
-                List.of("minecraft:air", state), Map.of(new ChunkPos(0, 0), cells));
+        return ArenaSnapshot.of("default", world.getUID().toString(), 0, 60, 0, 15, 70, 15, 1L,
+                List.of("minecraft:air", state), Map.of(new ChunkPos(0, 0), cells), List.of());
     }
 }

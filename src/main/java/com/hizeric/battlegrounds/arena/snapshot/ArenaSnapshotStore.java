@@ -1,14 +1,20 @@
 package com.hizeric.battlegrounds.arena.snapshot;
 
+import com.hizeric.battlegrounds.arena.ArenaIntegrity;
 import com.hizeric.battlegrounds.arena.ArenaRegion;
-import com.hizeric.battlegrounds.util.MapIds;
+import com.hizeric.battlegrounds.arena.restore.blockentity.BlockEntityRegistry;
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.BlockEntityRecord;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkPos;
+import com.hizeric.battlegrounds.util.MapIds;
 import org.bukkit.Chunk;
 import org.bukkit.ChunkSnapshot;
+import org.bukkit.Material;
 import org.bukkit.World;
+import org.bukkit.block.BlockState;
 import org.bukkit.block.data.BlockData;
 
 import java.io.IOException;
+import java.lang.ref.SoftReference;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -17,17 +23,29 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
  * Disk owner for per-map snapshots: {@code battleground/arena/<mapId>/snapshot.bin}.
- * Only an explicit admin capture writes a file; a missing snapshot warns and returns null so a
- * dirty world can never silently become the baseline.
+ * Only an explicit admin capture writes a file; a missing snapshot returns null so a dirty world
+ * can never silently become the baseline.
+ *
+ * <ul>
+ *   <li><b>Cached decode.</b> Status checks, protection and the restore engine all call
+ *       {@link #load}; the decoded snapshot is kept behind a soft reference keyed by the file's
+ *       size and modification time, so the file is decoded once, not once per consumer.</li>
+ *   <li><b>Backups.</b> A capture never destroys the previous baseline: the last
+ *       {@value #BACKUPS} snapshots are rotated to {@code snapshot.bin.bak1..N}.</li>
+ *   <li><b>Block entities.</b> Container contents, loot tables and signs are captured next to the
+ *       blocks through {@link BlockEntityRegistry}.</li>
+ * </ul>
  */
 public final class ArenaSnapshotStore {
 
@@ -36,15 +54,32 @@ public final class ArenaSnapshotStore {
     public static final long MAX_SNAPSHOT_BYTES = 64L * 1024L * 1024L;
     /** Reject a capture selection larger than this before loading any chunk. */
     public static final long MAX_CAPTURE_VOLUME = 16_000_000L;
+    public static final int BACKUPS = 3;
 
-    private static final String TMP_SUFFIX = ".tmp";
+    private static final String FILE_NAME = "snapshot.bin";
+
+    private record Cached(long size, long modified, SoftReference<ArenaSnapshot> snapshot) {
+    }
 
     private final Path arenaRoot;
     private final Logger logger;
+    private final BlockEntityRegistry blockEntities;
+    private final Map<String, Cached> cache = new HashMap<>();
+    private ArenaIntegrity integrity;
 
     public ArenaSnapshotStore(Path arenaRoot, Logger logger) {
+        this(arenaRoot, logger, BlockEntityRegistry.withDefaults());
+    }
+
+    public ArenaSnapshotStore(Path arenaRoot, Logger logger, BlockEntityRegistry blockEntities) {
         this.arenaRoot = Objects.requireNonNull(arenaRoot, "arenaRoot");
         this.logger = Objects.requireNonNull(logger, "logger");
+        this.blockEntities = Objects.requireNonNull(blockEntities, "blockEntities");
+    }
+
+    /** After a successful capture the world is, by definition, the baseline: mark it clean. */
+    public void setIntegrity(ArenaIntegrity integrity) {
+        this.integrity = integrity;
     }
 
     public Path snapshotPath(String mapId) {
@@ -52,60 +87,92 @@ public final class ArenaSnapshotStore {
         if (!MapIds.isValid(normalized)) {
             throw new IllegalArgumentException("unsafe arena map id: " + mapId);
         }
-        return arenaRoot.resolve(normalized).resolve("snapshot.bin");
+        return arenaRoot.resolve(normalized).resolve(FILE_NAME);
     }
 
     public boolean exists(String mapId) {
         return Files.isRegularFile(snapshotPath(mapId));
     }
 
+    /** The decoded snapshot, or null when none was captured. Main thread only. */
     public ArenaSnapshot load(String mapId) throws IOException {
         Path file = snapshotPath(mapId);
         if (!Files.isRegularFile(file)) {
-            logger.warning("No arena snapshot for map '" + mapId + "' at " + file
-                    + " - restore skipped until an admin captures it.");
+            cache.remove(mapId);
+            logger.fine("No arena snapshot for map '" + mapId + "' at " + file);
             return null;
         }
         long size = Files.size(file);
+        long modified = Files.getLastModifiedTime(file).toMillis();
+        Cached cached = cache.get(mapId);
+        if (cached != null && cached.size() == size && cached.modified() == modified) {
+            ArenaSnapshot hit = cached.snapshot().get();
+            if (hit != null) return hit;
+        }
         if (size > MAX_SNAPSHOT_BYTES) {
             throw new IOException("arena snapshot file is too large (" + size + " bytes, max "
                     + MAX_SNAPSHOT_BYTES + "): " + file);
         }
-        return ArenaSnapshotCodec.decode(Files.readAllBytes(file));
+        ArenaSnapshot decoded = ArenaSnapshotCodec.decode(Files.readAllBytes(file));
+        cache.put(mapId, new Cached(size, modified, new SoftReference<>(decoded)));
+        return decoded;
     }
 
-    /** Atomic, durable write: temp file, fsync, then replace the target in one move. */
+    /** Atomic, durable write: backups, temp file, fsync, replace in one move, fsync the directory. */
     public void save(String mapId, ArenaSnapshot snapshot) throws IOException {
         Path target = snapshotPath(mapId);
         Files.createDirectories(target.getParent());
-        Path temp = target.resolveSibling(target.getFileName() + TMP_SUFFIX);
         byte[] bytes = ArenaSnapshotCodec.encode(snapshot);
         if (bytes.length > MAX_SNAPSHOT_BYTES) {
             throw new IOException("arena snapshot is too large to save (" + bytes.length + " bytes, max "
                     + MAX_SNAPSHOT_BYTES + "): " + target + " - existing snapshot left untouched");
         }
+        Path temp = target.resolveSibling(FILE_NAME + "." + System.nanoTime() + ".tmp");
         try {
             try (FileChannel channel = FileChannel.open(temp,
-                    StandardOpenOption.CREATE, StandardOpenOption.WRITE,
-                    StandardOpenOption.TRUNCATE_EXISTING)) {
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                 ByteBuffer buffer = ByteBuffer.wrap(bytes);
                 while (buffer.hasRemaining()) channel.write(buffer);
                 channel.force(true);
             }
+            rotateBackups(target);
             try {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING,
                         StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
             }
+            syncDirectory(target.getParent());
         } finally {
             Files.deleteIfExists(temp);
+        }
+        cache.remove(mapId);
+    }
+
+    private static void rotateBackups(Path target) throws IOException {
+        if (!Files.isRegularFile(target)) return;
+        for (int i = BACKUPS; i >= 2; i--) {
+            Path from = target.resolveSibling(FILE_NAME + ".bak" + (i - 1));
+            if (Files.isRegularFile(from)) {
+                Files.move(from, target.resolveSibling(FILE_NAME + ".bak" + i),
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+        Files.copy(target, target.resolveSibling(FILE_NAME + ".bak1"), StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private static void syncDirectory(Path directory) {
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (IOException | RuntimeException ignored) {
+            // not every platform can fsync a directory; the file itself is already durable
         }
     }
 
     /**
-     * Captures the region into the map's snapshot and saves it. Synchronous admin action:
-     * callers must run it outside a round, on the main thread.
+     * Captures the region into the map's snapshot and saves it. Synchronous admin action: callers
+     * must run it outside a round, on the main thread. Chunks are read through {@link ChunkSnapshot}
+     * copies and empty sections are not read at all, which is the bulk of a typical arena.
      */
     public ArenaSnapshot capture(String mapId, ArenaRegion region) throws IOException {
         World world = region == null ? null : region.world();
@@ -135,16 +202,15 @@ public final class ArenaSnapshotStore {
                     + " (max " + MAX_CAPTURE_VOLUME + " cells); nothing was scanned or saved");
         }
 
-        // shortcut: capture runs synchronously on the main thread. It is an explicit
-        // admin action outside a round, capped by MAX_CAPTURE_VOLUME and logged with its
-        // duration; replace with a budgeted capture engine if arenas grow past that.
         long started = System.nanoTime();
         logger.warning("Capturing arena snapshot for map '" + mapId + "' (" + volume
                 + " blocks): capture is synchronous on the main thread.");
 
         Map<BlockData, Integer> lookup = new HashMap<>();
         List<String> states = new ArrayList<>();
-        Map<ChunkPos, int[]> chunks = new TreeMap<>();
+        int airIndex = indexOf(lookup, states, Material.AIR.createBlockData());
+        Map<ChunkPos, short[]> chunks = new TreeMap<>();
+        List<BlockEntityRecord> entities = new ArrayList<>();
 
         for (int chunkX = minX >> 4; chunkX <= maxX >> 4; chunkX++) {
             for (int chunkZ = minZ >> 4; chunkZ <= maxZ >> 4; chunkZ++) {
@@ -153,35 +219,77 @@ public final class ArenaSnapshotStore {
                 int x1 = Math.min(maxX, chunkX * ArenaSnapshot.CHUNK_SIZE + ArenaSnapshot.CHUNK_SIZE - 1);
                 int z0 = Math.max(minZ, chunkZ * ArenaSnapshot.CHUNK_SIZE);
                 int z1 = Math.min(maxZ, chunkZ * ArenaSnapshot.CHUNK_SIZE + ArenaSnapshot.CHUNK_SIZE - 1);
+                // 3-arg form: the 4-arg overload is unimplemented in MockBukkit (used by tests).
                 ChunkSnapshot chunk = loaded.getChunkSnapshot(false, false, false);
-                int[] cells = new int[ArenaSnapshot.cellCount(minX, minY, minZ, maxX, maxY, maxZ,
+                short[] cells = new short[ArenaSnapshot.cellCount(minX, minY, minZ, maxX, maxY, maxZ,
                         chunkX, chunkZ)];
                 int offset = 0;
                 for (int y = minY; y <= maxY; y++) {
+                    boolean empty = chunk.isSectionEmpty((y - worldMinY) >> 4);
                     for (int z = z0; z <= z1; z++) {
                         for (int x = x0; x <= x1; x++) {
-                            BlockData data = chunk.getBlockData(x & 15, y, z & 15);
-                            Integer index = lookup.get(data);
-                            if (index == null) {
-                                index = states.size();
-                                states.add(data.getAsString());
-                                lookup.put(data, index);
+                            if (empty) {
+                                cells[offset++] = (short) airIndex;
+                                continue;
                             }
-                            cells[offset++] = index;
+                            cells[offset++] = (short) indexOf(lookup, states,
+                                    chunk.getBlockData(x & 15, y, z & 15));
                         }
                     }
                 }
                 chunks.put(new ChunkPos(chunkX, chunkZ), cells);
+                collectBlockEntities(loaded, region, entities);
             }
         }
 
-        ArenaSnapshot snapshot = new ArenaSnapshot(mapId, world.getUID().toString(),
+        ArenaSnapshot snapshot = ArenaSnapshot.adopt(mapId, world.getUID().toString(),
                 minX, minY, minZ, maxX, maxY, maxZ,
-                System.currentTimeMillis(), states, chunks);
+                System.currentTimeMillis(), states, chunks, entities);
         save(mapId, snapshot);
+        if (integrity != null) integrity.markClean(mapId);
         logger.info("Captured arena snapshot for map '" + mapId + "' in "
-                + ((System.nanoTime() - started) / 1_000_000L) + " ms.");
+                + ((System.nanoTime() - started) / 1_000_000L) + " ms ("
+                + entities.size() + " block entities).");
         return snapshot;
+    }
+
+    private void collectBlockEntities(Chunk chunk, ArenaRegion region, List<BlockEntityRecord> out) {
+        Collection<BlockState> states;
+        try {
+            states = chunk.getTileEntities(
+                    block -> region.containsBlock(block.getX(), block.getY(), block.getZ()), true);
+        } catch (RuntimeException e) {
+            // Some chunk implementations (e.g. test doubles) lack tile-entity queries; the block
+            // capture still stands and only block-entity contents go unrestored for this chunk.
+            logger.log(Level.WARNING, "Could not list block entities in chunk " + chunk.getX() + ","
+                    + chunk.getZ() + "; their contents will not be restored.", e);
+            return;
+        }
+        for (BlockState state : states) {
+            try {
+                byte[] payload = blockEntities.capture(state);
+                if (payload != null) {
+                    out.add(new BlockEntityRecord(state.getX(), state.getY(), state.getZ(), payload));
+                }
+            } catch (IOException | RuntimeException e) {
+                logger.log(Level.WARNING, "Could not capture the block entity at " + state.getX() + ","
+                        + state.getY() + "," + state.getZ() + "; it will not be restored.", e);
+            }
+        }
+    }
+
+    private static int indexOf(Map<BlockData, Integer> lookup, List<String> states, BlockData data) {
+        Integer index = lookup.get(data);
+        if (index == null) {
+            index = states.size();
+            if (index >= ArenaSnapshot.MAX_PALETTE) {
+                throw new IllegalStateException("arena has more than " + ArenaSnapshot.MAX_PALETTE
+                        + " distinct block states");
+            }
+            states.add(data.getAsString());
+            lookup.put(data, index);
+        }
+        return index;
     }
 
     /** Saturating multiply for volume checks; returns cap+1 once the product exceeds cap. */

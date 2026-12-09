@@ -1,9 +1,11 @@
 package com.hizeric.battlegrounds;
 
+import com.hizeric.battlegrounds.arena.ArenaIntegrity;
 import com.hizeric.battlegrounds.arena.ArenaProtection;
 import com.hizeric.battlegrounds.arena.ArenaStatus;
 import com.hizeric.battlegrounds.arena.ArenaStore;
 import com.hizeric.battlegrounds.arena.restore.ArenaRestoreEngine;
+import com.hizeric.battlegrounds.arena.restore.blockentity.BlockEntityRegistry;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import com.hizeric.battlegrounds.command.BgCommand;
 import com.hizeric.battlegrounds.config.PluginSettings;
@@ -32,6 +34,7 @@ import java.util.List;
 public final class BattlegroundsCore extends JavaPlugin {
 
     private RoundService rounds;
+    private ArenaRestoreEngine engine;
 
     @Override
     public void onEnable() {
@@ -40,13 +43,19 @@ public final class BattlegroundsCore extends JavaPlugin {
 
         ArenaStore arenaStore = new ArenaStore(this, new File(getDataFolder(), "battleground"));
         arenaStore.load();
-        ArenaSnapshotStore snapshots = new ArenaSnapshotStore(
-                new File(getDataFolder(), "battleground/arena").toPath(), getLogger());
-        ArenaStatus arenaStatus = new ArenaStatus(arenaStore, snapshots);
+        java.nio.file.Path arenaRoot = new File(getDataFolder(), "battleground/arena").toPath();
+        // One registry for capture and restore so both sides agree on block-entity payloads.
+        BlockEntityRegistry blockEntities = BlockEntityRegistry.withDefaults();
+        ArenaIntegrity integrity = new ArenaIntegrity(arenaRoot, getLogger());
+        ArenaSnapshotStore snapshots = new ArenaSnapshotStore(arenaRoot, getLogger(), blockEntities);
+        snapshots.setIntegrity(integrity);
+        ArenaStatus arenaStatus = new ArenaStatus(arenaStore, snapshots, integrity);
         arenaStatus.refresh();
 
-        ArenaRestoreEngine engine = new ArenaRestoreEngine(this, getLogger(), settings::get);
-        ArenaProtection protection = new ArenaProtection(settings::get, arenaStore::region);
+        engine = new ArenaRestoreEngine(this, settings::get, blockEntities, integrity,
+                ArenaRestoreEngine.Options.defaults());
+        ArenaProtection protection = new ArenaProtection(settings::get, arenaStore::region, this);
+        protection.attachIntegrity(integrity, arenaStore::activeMapId);
         getServer().getPluginManager().registerEvents(protection, this);
 
         // FFA gameplay services (all round-scoped state lives in these, not in RoundService).
@@ -89,6 +98,7 @@ public final class BattlegroundsCore extends JavaPlugin {
     @Override
     public void onDisable() {
         if (rounds != null) rounds.disable();
+        if (engine != null) engine.shutdown(); // stops the scan worker pool the rewrite introduced
     }
 }
 

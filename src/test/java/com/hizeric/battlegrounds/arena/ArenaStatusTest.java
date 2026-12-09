@@ -105,9 +105,15 @@ class ArenaStatusTest {
     void recreatedWorldWithTheSameNameIsInvalid() throws IOException {
         store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
         ArenaSnapshot base = snapshots.capture("default", store.region());
-        snapshots.save("default", new ArenaSnapshot(base.mapId(), UUID.randomUUID().toString(),
+        java.util.Map<ArenaSnapshot.ChunkPos, short[]> chunks = new java.util.TreeMap<>();
+        for (ArenaSnapshot.ChunkPos pos : base.chunkPositions()) {
+            short[] cells = new short[base.cellsInChunk(pos)];
+            for (int i = 0; i < cells.length; i++) cells[i] = (short) base.chunkCellsView(pos).get(i);
+            chunks.put(pos, cells);
+        }
+        snapshots.save("default", ArenaSnapshot.of(base.mapId(), UUID.randomUUID().toString(),
                 base.minX(), base.minY(), base.minZ(), base.maxX(), base.maxY(), base.maxZ(),
-                base.capturedAt(), base.palette(), base.chunks()));
+                base.capturedAt(), base.palette(), chunks, base.blockEntities()));
 
         assertEquals(ArenaReadiness.INVALID, status.refresh());
     }

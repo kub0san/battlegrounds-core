@@ -13,6 +13,7 @@ import java.util.UUID;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ArenaSnapshotValidatorTest {
@@ -47,19 +48,21 @@ class ArenaSnapshotValidatorTest {
         assertFalse(validate("default", snapshot(0, 60, 0, 15, 62, 15), region(0, 60, 0, 15, 62, 15), tiny).valid());
     }
 
+    // Incomplete coverage and out-of-range indices are now structural: the snapshot
+    // constructor refuses them, so they can never reach the validator.
     @Test
     void rejectsIncompleteChunkCoverage() {
         int cells = ArenaSnapshot.cellCount(0, 60, 0, 16, 61, 1, 0, 0);
-        ArenaSnapshot missing = new ArenaSnapshot("default", WORLD.id().toString(), 0, 60, 0, 16, 61, 1,
-                1L, List.of("minecraft:air"), Map.of(new ChunkPos(0, 0), new int[cells]));
-        assertFalse(validate("default", missing, region(0, 60, 0, 16, 61, 1), WORLD).valid());
+        assertThrows(IllegalArgumentException.class, () -> ArenaSnapshot.of("default", WORLD.id().toString(),
+                0, 60, 0, 16, 61, 1, 1L, List.of("minecraft:air"),
+                Map.of(new ChunkPos(0, 0), new short[cells]), List.of()));
     }
 
     @Test
     void rejectsOutOfRangePaletteIndex() {
-        ArenaSnapshot bad = new ArenaSnapshot("default", WORLD.id().toString(), 0, 60, 0, 0, 60, 0,
-                1L, List.of("minecraft:air"), Map.of(new ChunkPos(0, 0), new int[]{7}));
-        assertFalse(validate("default", bad, region(0, 60, 0, 0, 60, 0), WORLD).valid());
+        assertThrows(IllegalArgumentException.class, () -> ArenaSnapshot.of("default", WORLD.id().toString(),
+                0, 60, 0, 0, 60, 0, 1L, List.of("minecraft:air"),
+                Map.of(new ChunkPos(0, 0), new short[]{7}), List.of()));
     }
 
     @Test
@@ -76,15 +79,15 @@ class ArenaSnapshotValidatorTest {
     }
 
     private static ArenaSnapshot snapshot(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
-        Map<ChunkPos, int[]> chunks = new TreeMap<>();
+        Map<ChunkPos, short[]> chunks = new TreeMap<>();
         for (int cx = minX >> 4; cx <= maxX >> 4; cx++) {
             for (int cz = minZ >> 4; cz <= maxZ >> 4; cz++) {
                 chunks.put(new ChunkPos(cx, cz),
-                        new int[ArenaSnapshot.cellCount(minX, minY, minZ, maxX, maxY, maxZ, cx, cz)]);
+                        new short[ArenaSnapshot.cellCount(minX, minY, minZ, maxX, maxY, maxZ, cx, cz)]);
             }
         }
-        return new ArenaSnapshot("default", WORLD.id().toString(), minX, minY, minZ, maxX, maxY, maxZ,
-                1L, List.of("minecraft:air"), chunks);
+        return ArenaSnapshot.of("default", WORLD.id().toString(), minX, minY, minZ, maxX, maxY, maxZ,
+                1L, List.of("minecraft:air"), chunks, List.of());
     }
 
     private static ArenaSnapshotValidator.ValidationResult validate(

@@ -1,746 +1,664 @@
 package com.hizeric.battlegrounds.arena.restore;
 
+import com.hizeric.battlegrounds.arena.ArenaIntegrity;
 import com.hizeric.battlegrounds.arena.ArenaRegion;
 import com.hizeric.battlegrounds.arena.restore.ArenaChunkWork.Policy;
 import com.hizeric.battlegrounds.arena.restore.ArenaChunkWork.TicketLedger;
 import com.hizeric.battlegrounds.arena.restore.ArenaChunkWork.WorkBudget;
-import com.hizeric.battlegrounds.arena.restore.ArenaRestoreQueue.Dispatch;
+import com.hizeric.battlegrounds.arena.restore.blockentity.BlockEntityRegistry;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.BlockEntityRecord;
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkCells;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkPos;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotValidator;
 import com.hizeric.battlegrounds.config.PluginSettings;
-import com.hizeric.battlegrounds.util.BlockKey;
-import com.hizeric.battlegrounds.util.MapIds;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
+import org.bukkit.ChunkSnapshot;
 import org.bukkit.World;
-import org.bukkit.block.data.BlockData;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
 import org.bukkit.plugin.Plugin;
 
+import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.function.Function;
-import java.util.function.LongSupplier;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * The one arena regeneration system: every snapshot cell is reconciled back to the per-map
- * snapshot in a single budgeted work queue, with one progress counter and one terminal gate.
+ * Restores an arena to its snapshot with a main-thread cost proportional to what changed, not to
+ * the arena's volume.
  *
- * <p>The snapshot is the only source of truth. For each cell the engine reads the current block
- * state through a {@link SectionStateReader} seam and writes only the cells that differ (physics
- * off, main thread). A cell whose state cannot be read fails its chunk: the reconcile never
- * silently skips a cell.</p>
+ * <h2>How it works</h2>
+ * <ol>
+ *   <li><b>Load.</b> Every arena chunk is ticketed and loaded asynchronously (bounded in flight).</li>
+ *   <li><b>Scan (off-thread).</b> The main thread takes a {@code ChunkSnapshot} copy of a loaded
+ *       chunk and hands it to a worker, which runs {@link ChunkDiff#scan} against the snapshot.
+ *       Whole air sections are skipped without reading a cell, and stateless blocks are compared
+ *       by material only.</li>
+ *   <li><b>Write (budgeted).</b> The main thread applies only the mismatching cells, bounded per
+ *       tick by milliseconds, block count and chunk count ({@link ArenaChunkWork}).</li>
+ *   <li><b>Block entities.</b> After a chunk's blocks are right, container contents, signs and
+ *       other registered block entities are compared semantically and re-applied if they differ.</li>
+ *   <li><b>Rounds.</b> Chunks that needed any change are re-scanned in the next round. The restore
+ *       succeeds only when a round over <em>all</em> chunks finds nothing to change (when
+ *       {@link Options#fullFinalVerify} is on, which is the default), so success always means a
+ *       complete, independent verification pass came back clean.</li>
+ * </ol>
  *
- * <p>Blocks only: block-entity contents are outside this system. A clean arena produces zero
- * writes, and the restore finishes only after one whole verification generation (write-free
- * re-scan) has zero mismatches, with bounded repair passes in between.</p>
+ * <p>All engine state is touched only from the main thread. Chunk-load callbacks and scan results
+ * cross threads exclusively through two concurrent queues, tagged with a generation so a cancelled
+ * or superseded restore can never be corrupted by a late result.</p>
+ *
+ * <p>Fail-closed: a chunk that cannot be loaded or scanned after bounded retries, a world that
+ * disappears, or blocks that do not converge within {@link Options#maxRounds} fail the restore.
+ * Block entity problems are logged and reported in the {@link RestoreResult} but do not fail the
+ * restore unless {@link Options#strictBlockEntities} is set.</p>
  */
 public final class ArenaRestoreEngine implements RestoreHandle {
 
-    private enum Phase { IDLE, RESTORING, DONE }
-
-    private static final int MAX_IN_FLIGHT = 8;
-    private static final int MAX_CHUNK_LOAD_ATTEMPTS = 3;
-    private static final int MAX_REPAIR_PASSES = 3;
-    /** Reads are bounded by the time budget only; a dispatch hands the cursor a whole-chunk slice. */
-    private static final int READ_SLICE_CAP = Integer.MAX_VALUE;
-
-    interface ChunkLoader {
-        CompletableFuture<Chunk> load(World world, int cx, int cz);
+    /** Tuning that is not part of the live plugin settings. */
+    public record Options(int maxChunksInFlight, int maxScansInFlight, int maxRounds,
+                          int maxChunkRetries, boolean fullFinalVerify, boolean strictBlockEntities,
+                          int workerThreads) {
+        public static Options defaults() {
+            int cores = Runtime.getRuntime().availableProcessors();
+            return new Options(8, 12, 5, 3, true, false, Math.max(1, Math.min(3, cores - 1)));
+        }
     }
 
-    interface MainRunner {
-        void run(Runnable task);
+    private enum Phase { IDLE, RUNNING, SUCCEEDED, FAILED, REJECTED, CANCELLED }
+
+    private enum JobPhase { QUEUED, LOADING, LOADED, SCANNING, WRITING, BLOCK_ENTITIES, DONE, RETRY_WAIT }
+
+    private record TicketKey(UUID worldId, int x, int z) {
     }
 
-    interface BlockWriter {
-        void write(World world, Chunk chunk, long packed, String state, boolean physics);
+    private static final class Job {
+        final ChunkPos pos;
+        final ChunkCells cells;
+        final ChunkDiff.Layout layout;
+        final List<BlockEntityRecord> blockEntities;
+        JobPhase phase = JobPhase.QUEUED;
+        JobPhase retryTo;
+        long retryAtTick;
+        Chunk chunk;
+        boolean leased;
+        int failures;
+        int[] writes;
+        int writeCount;
+        int writeCursor;
+        int blockEntityCursor;
+        boolean blocksChanged;
+        boolean blockEntitiesChanged;
+
+        Job(ArenaSnapshot snapshot, ChunkPos pos) {
+            this.pos = pos;
+            this.cells = snapshot.chunkCellsView(pos);
+            this.layout = ChunkDiff.Layout.of(snapshot, pos);
+            this.blockEntities = snapshot.blockEntitiesIn(pos);
+        }
     }
 
-    interface PolicySource {
-        Policy get();
+    private record Loaded(int generation, Job job, Chunk chunk, Throwable error) {
     }
 
-    record Deps(ChunkLoader loader, MainRunner runner, BlockWriter writer,
-                PolicySource policy, TicketLedger<String> tickets, World forcedWorld) {
-    }
-
-    record SchedulerRejection(Dispatch dispatch, long generation) {
+    private record Scanned(int generation, Job job, ChunkDiff.Result result, Throwable error) {
     }
 
     private final Plugin plugin;
     private final Logger logger;
-    private final LongSupplier nanoClock;
-    private final Deps deps;
-    private final ArenaRestoreQueue queue = new ArenaRestoreQueue();
-    private final Map<ChunkPos, Integer> loadAttempts = new HashMap<>();
-    private final Map<ChunkPos, Chunk> loadedChunks = new HashMap<>();
-    /** Tickets remain held until terminal verification, not merely until the load callback ends. */
-    private final Map<ChunkPos, TicketLedger.Lease> chunkTickets = new HashMap<>();
-    private final Set<ChunkPos> loadingChunks = new LinkedHashSet<>();
-    private final Map<ChunkPos, ArenaVerification.ChunkScan> roundScans = new LinkedHashMap<>();
-    private final Set<Long> unreadableCells = new LinkedHashSet<>();
-    private final Set<Long> roundMismatches = new LinkedHashSet<>();
-    /** Repair work survives tick boundaries; a partial budget slice never discards its remainder. */
-    private final List<Long> repairQueue = new ArrayList<>();
-    private int repairCursor;
-    private final Set<ChunkPos> chunksWithWrites = new LinkedHashSet<>();
-    private final List<SchedulerRejection> handoffRejections = new ArrayList<>();
-    private int pendingLoads;
-    private long writtenChunks;
-    private int loadFailureCount;
-    private int stateReadFailureCount;
-    private int repairPassCount;
-    private int ticketReleaseFailures;
-    private long generation;
-    private boolean verifyRoundOpen;
-    private SectionStateReader stateReader = SectionStateReader.create();
-    private String mapId = MapIds.DEFAULT_MAP_ID;
-    private ArenaRegion region;
-    private ArenaSnapshot snapshot;
+    private final Supplier<PluginSettings> settings;
+    private final BlockEntityRegistry blockEntities;
+    private final ArenaIntegrity integrity;
+    private final Options options;
+
+    private final ConcurrentLinkedQueue<Loaded> loadedEvents = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<Scanned> scannedEvents = new ConcurrentLinkedQueue<>();
+    private final TicketLedger<TicketKey> tickets;
+    private ExecutorService executor;
+
+    private volatile int generation;
     private Phase phase = Phase.IDLE;
-    private boolean restoring;
+    private RestoreResult lastResult;
 
-    public ArenaRestoreEngine(Plugin plugin, Logger logger, Supplier<PluginSettings> settings) {
-        this(plugin, logger, System::nanoTime, bukkitDeps(plugin, settings));
+    // Per-restore state (main thread only).
+    private String mapId;
+    private World world;
+    private ArenaSnapshot snapshot;
+    private PaletteBlockData palette;
+    private int worldMinY;
+    private List<Job> jobs = List.of();
+    private final ArrayDeque<Job> loadQueue = new ArrayDeque<>();
+    private final ArrayDeque<Job> scanQueue = new ArrayDeque<>();
+    private final ArrayDeque<Job> writeQueue = new ArrayDeque<>();
+    private final ArrayDeque<Job> blockEntityQueue = new ArrayDeque<>();
+    private final List<Job> retryList = new ArrayList<>();
+    private int loading;
+    private int scanning;
+    private int round;
+    private boolean roundFull;
+    private int scopeSize;
+    private int doneInRound;
+    private long tick;
+    private long startNanos;
+    private long mainNanos;
+    private long blocksWritten;
+    private int blockEntitiesRestored;
+    private int blockEntityIssues;
+    private long cellsCompared;
+    private long cellsSkipped;
+    private int loadRetries;
+    private int scanRetries;
+
+    public ArenaRestoreEngine(Plugin plugin, Supplier<PluginSettings> settings) {
+        this(plugin, settings, BlockEntityRegistry.withDefaults(), null, Options.defaults());
     }
 
-    /** Test seam: injects every Bukkit side effect plus the live-policy source. */
-    ArenaRestoreEngine(Deps deps, Logger logger, LongSupplier nanoClock) {
-        this(null, logger, nanoClock, deps);
-    }
-
-    private ArenaRestoreEngine(Plugin plugin, Logger logger, LongSupplier nanoClock, Deps deps) {
+    public ArenaRestoreEngine(Plugin plugin, Supplier<PluginSettings> settings,
+                              BlockEntityRegistry blockEntities, ArenaIntegrity integrity, Options options) {
         this.plugin = plugin;
-        this.logger = logger;
-        this.nanoClock = nanoClock == null ? System::nanoTime : nanoClock;
-        this.deps = deps;
+        this.logger = plugin.getLogger();
+        this.settings = settings;
+        this.blockEntities = blockEntities;
+        this.integrity = integrity;
+        this.options = options;
+        this.tickets = new TicketLedger<>(this::addTicket, this::removeTicket);
     }
 
-    static Function<String, BlockData> blockDataCache(Function<String, BlockData> parse) {
-        Map<String, BlockData> cached = new HashMap<>();
-        return state -> cached.computeIfAbsent(state, parse);
-    }
-
-    private static Deps bukkitDeps(Plugin plugin, Supplier<PluginSettings> settings) {
-        TicketLedger<String> tickets = new TicketLedger<>(
-                key -> applyTicket(plugin, key, true),
-                key -> applyTicket(plugin, key, false));
-        Function<String, BlockData> blockData = blockDataCache(Bukkit::createBlockData);
-        return new Deps(
-                (world, cx, cz) -> world.getChunkAtAsync(cx, cz),
-                task -> Bukkit.getScheduler().runTask(plugin, task),
-                (world, chunk, packed, state, physics) -> {
-                    BlockData data = blockData.apply(state);
-                    chunk.getBlock(BlockKey.unpackX(packed) & 15, BlockKey.unpackY(packed),
-                            BlockKey.unpackZ(packed) & 15).setBlockData(data, physics);
-                },
-                () -> Policy.from(settings.get()),
-                tickets,
-                null);
-    }
-
-    /** Key format {@code <world>/<chunkX>/<chunkZ>}, parsed from the right so world names may contain '/'. */
-    private static void applyTicket(Plugin plugin, String key, boolean add) {
-        int zSep = key.lastIndexOf('/');
-        int xSep = zSep <= 0 ? -1 : key.lastIndexOf('/', zSep - 1);
-        if (zSep <= 0 || xSep <= 0) return;
-        World world = Bukkit.getWorld(key.substring(0, xSep));
-        if (world == null) return;
-        int cx = Integer.parseInt(key.substring(xSep + 1, zSep));
-        int cz = Integer.parseInt(key.substring(zSep + 1));
-        if (add) {
-            world.addPluginChunkTicket(cx, cz, plugin);
-        } else {
-            world.removePluginChunkTicket(cx, cz, plugin);
-        }
-    }
-
-    /** Test seam: inject the state reader the reconcile compares against. */
-    void stateReader(SectionStateReader reader) {
-        this.stateReader = reader == null ? SectionStateReader.create() : reader;
-    }
+    // ------------------------------------------------------------------ RestoreHandle
 
     @Override
     public boolean beginRestore(ArenaRegion region, String mapId, ArenaSnapshot snapshot) {
-        cancel();
-        if (region == null || snapshot == null) {
-            logger.warning("Arena restore skipped: region or snapshot is missing.");
-            queue.fail();
-            return false;
-        }
+        stopCurrent(Phase.CANCELLED, null);
+        generation++;
+        resetCounters();
+        this.mapId = mapId;
 
-        this.region = region;
-        this.mapId = mapId == null || mapId.isBlank() ? MapIds.DEFAULT_MAP_ID : mapId;
-        this.snapshot = snapshot;
-
-        World target = world();
-        ArenaSnapshotValidator.WorldInfo worldInfo = target == null ? null
-                : new ArenaSnapshotValidator.WorldInfo(target.getUID(), target.getName(),
-                        target.getMinHeight(), target.getMaxHeight());
+        World world = region == null ? null : region.world();
+        if (world == null) return reject("arena world is not loaded");
+        ArenaSnapshotValidator.WorldInfo info = new ArenaSnapshotValidator.WorldInfo(
+                world.getUID(), world.getName(), world.getMinHeight(), world.getMaxHeight());
         ArenaSnapshotValidator.ValidationResult validation = ArenaSnapshotValidator.validate(
-                this.mapId, snapshot, region, worldInfo, ArenaRestoreEngine::parsesBlockState);
-        if (!validation.valid()) {
-            logger.warning("Arena restore aborted for map '" + this.mapId + "': " + validation.reason());
-            queue.fail();
-            return false;
-        }
+                mapId, snapshot, region, info, state -> {
+                    try {
+                        Bukkit.createBlockData(state);
+                        return true;
+                    } catch (IllegalArgumentException e) {
+                        return false;
+                    }
+                });
+        if (!validation.valid()) return reject(validation.reason());
 
-        resetForNewRestore();
-        for (ChunkPos pos : snapshot.chunkPositions()) {
-            queue.enqueue(pos, ArenaVerification.positionsView(snapshot, pos));
-        }
-
-        logger.info("Arena restore: reconciling " + queue.totalPositions() + " snapshot cells over "
-                + snapshot.chunkPositions().size() + " chunks for map '" + this.mapId
-                + "' (compare-before-write).");
-        phase = Phase.RESTORING;
-        restoring = true;
-        return true;
-    }
-
-    private static boolean parsesBlockState(String state) {
         try {
-            Bukkit.createBlockData(state);
-            return true;
-        } catch (IllegalArgumentException e) {
-            return false;
+            this.palette = PaletteBlockData.parse(snapshot);
+        } catch (RuntimeException e) {
+            return reject("palette could not be parsed: " + e.getMessage());
         }
+
+        this.mapId = mapId;
+        this.world = world;
+        this.snapshot = snapshot;
+        this.worldMinY = world.getMinHeight();
+        List<Job> created = new ArrayList<>(snapshot.chunkPositions().size());
+        for (ChunkPos pos : snapshot.chunkPositions()) created.add(new Job(snapshot, pos));
+        this.jobs = created;
+        this.startNanos = System.nanoTime();
+        this.phase = Phase.RUNNING;
+        if (integrity != null) integrity.mark(mapId, ArenaIntegrity.State.RESTORING);
+        startRound(jobs, true);
+        return true;
     }
 
     @Override
     public boolean restoreStep() {
-        if (!restoring || queue.cancelled()) return true;
-        World world = world();
-        if (world == null) {
-            fail("arena world is not loaded");
-            return true;
-        }
+        if (phase != Phase.RUNNING) return true;
+        long began = System.nanoTime();
         try {
-            drainHandoffRejections();
-            if (!restoring || queue.failed()) return true;
-            Policy policy = deps.policy().get();
-            WorkBudget budget = new WorkBudget(policy.msPerTick(), policy.blocksPerTick(),
-                    policy.chunksPerTick(), nanoClock);
-            budget.beginTick();
-            dispatchReconcile(policy, budget);
-            // A load failure inside dispatchReconcile may have failed the restore; never verify or
-            // write after that. Verify only once every chunk is reconciled and no load is in flight.
-            if (!restoring || queue.failed()) return true;
-            if (pendingLoads == 0 && !queue.hasDispatchable(loadingChunks)) {
-                if (!repairQueue.isEmpty()) runRepairWork(budget);
-                else runVerifyWork(budget);
-            }
-            if (!restoring) return true;
-            return maybeFinish();
-        } catch (RuntimeException exception) {
-            // Nothing may escape the tick: an escaped throw cancels the scheduler task and leaves
-            // the arena RESTORING with its chunk tickets held forever.
-            if (restoring) fail("restore step failed: " + exception.getMessage());
-            return true;
+            step();
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Arena restore hit an unexpected error", e);
+            finish(Phase.FAILED, "unexpected error: " + e);
+        } finally {
+            mainNanos += System.nanoTime() - began;
         }
-    }
-
-    @Override
-    public void cancel() {
-        // Invalidate every asynchronous load callback, including callbacks arriving after shutdown.
-        generation++;
-        queue.cancel();
-        restoring = false;
-        phase = Phase.IDLE;
-        releaseTicketsSafely();
-        clearTransientState();
+        return phase != Phase.RUNNING;
     }
 
     @Override
     public boolean isRestoring() {
-        return restoring;
+        return phase == Phase.RUNNING;
     }
 
     @Override
     public boolean restoreFailed() {
-        return queue.failed();
+        return phase == Phase.FAILED || phase == Phase.REJECTED;
     }
 
     @Override
     public int progressPercent() {
-        if (phase == Phase.DONE && !queue.failed()) return 100;
-        return queue.progressPercent();
-    }
-
-    public Phase phase() {
-        return phase;
-    }
-
-    public long generation() {
-        return generation;
-    }
-
-    public String mapId() {
-        return mapId;
-    }
-
-    public long writtenChunks() {
-        return writtenChunks;
-    }
-
-    /** Async chunk-load failures only; state-read failures are counted separately. */
-    public int loadFailures() {
-        return loadFailureCount;
-    }
-
-    /** Unreadable reader results, counted separately from load failures. */
-    public int stateReadFailures() {
-        return stateReadFailureCount;
-    }
-
-    /** Completed repair passes that fully processed their mismatch queue. */
-    public int repairPasses() {
-        return repairPassCount;
-    }
-
-    /** Ticket leases whose release failed; they stay tracked in the ledger for a retry. */
-    public int ticketReleaseFailures() {
-        return ticketReleaseFailures;
-    }
-
-    // ---------------------------------------------------------------- internals
-
-    private void resetForNewRestore() {
-        queue.reset();
-        loadAttempts.clear();
-        chunksWithWrites.clear();
-        loadedChunks.clear();
-        chunkTickets.clear();
-        repairQueue.clear();
-        repairCursor = 0;
-        pendingLoads = 0;
-        loadFailureCount = 0;
-        stateReadFailureCount = 0;
-        repairPassCount = 0;
-        writtenChunks = 0;
-        ticketReleaseFailures = 0;
-        handoffRejections.clear();
-        callbackBudget = null;
-        callbackBudgetTick = -1L;
-        verifyRoundOpen = false;
-        roundScans.clear();
-        unreadableCells.clear();
-        roundMismatches.clear();
-        loadingChunks.clear();
-    }
-
-    private World world() {
-        return deps.forcedWorld() != null ? deps.forcedWorld()
-                : (region == null ? null : region.world());
-    }
-
-    private WorkBudget callbackBudget;
-    private long callbackBudgetTick = -1L;
-
-    /**
-     * Budget for a load callback: its own dispatch's budget while that tick is still live,
-     * otherwise ONE shared allowance per wall-clock window.
-     */
-    private WorkBudget budgetForCallback(WorkBudget dispatchBudget, Policy policy) {
-        if (dispatchBudget != null && dispatchBudget.canContinue()) return dispatchBudget;
-        long windowNanos = Math.max(1, policy.msPerTick()) * 1_000_000L;
-        long tick = nanoClock.getAsLong() / windowNanos;
-        if (callbackBudgetTick != tick || callbackBudget == null) {
-            callbackBudget = new WorkBudget(policy.msPerTick(), policy.blocksPerTick(),
-                    policy.chunksPerTick(), nanoClock);
-            callbackBudget.beginTick();
-            callbackBudgetTick = tick;
+        switch (phase) {
+            case SUCCEEDED:
+                return 100;
+            case IDLE:
+            case CANCELLED:
+            case REJECTED:
+                return 0;
+            default:
+                break;
         }
-        return callbackBudget;
+        int scope = Math.max(1, scopeSize);
+        int percent = round <= 1
+                ? (int) (90L * doneInRound / scope)
+                : 90 + (int) (9L * doneInRound / scope);
+        return Math.min(99, percent);
     }
 
-    private void dispatchReconcile(Policy policy, WorkBudget budget) {
-        World world = world();
-        int guard = 1000;
-        while (guard-- > 0) {
-            if (pendingLoads >= MAX_IN_FLIGHT) break;
-            if (!budget.canStartChunk()) break;
-            Dispatch dispatch = queue.next(READ_SLICE_CAP, loadingChunks);
-            if (dispatch == null) break;
+    @Override
+    public void cancel() {
+        if (phase == Phase.RUNNING) stopCurrent(Phase.CANCELLED, "cancelled");
+    }
+
+    @Override
+    public RestoreResult lastResult() {
+        return lastResult;
+    }
+
+    /** Stops the worker pool. Call from the plugin's {@code onDisable}. */
+    public void shutdown() {
+        cancel();
+        if (executor != null) {
+            executor.shutdownNow();
+            executor = null;
+        }
+    }
+
+    // ------------------------------------------------------------------ driver
+
+    private void step() {
+        tick++;
+        if (Bukkit.getWorld(world.getUID()) != world) {
+            finish(Phase.FAILED, "arena world was unloaded during the restore");
+            return;
+        }
+        Policy policy = Policy.from(settings.get());
+        WorkBudget budget = new WorkBudget(policy.msPerTick(), policy.blocksPerTick(),
+                policy.chunksPerTick(), null);
+        budget.beginTick();
+
+        drainRetries();
+        drainLoaded();
+        drainScanned();
+        if (phase != Phase.RUNNING) return;
+        startLoads(budget);
+        startScans(budget);
+        applyWrites(budget);
+        reconcileBlockEntities(budget);
+        evaluateRound();
+    }
+
+    private void drainRetries() {
+        if (retryList.isEmpty()) return;
+        for (int i = retryList.size() - 1; i >= 0; i--) {
+            Job job = retryList.get(i);
+            if (tick < job.retryAtTick) continue;
+            retryList.remove(i);
+            job.phase = job.retryTo;
+            (job.retryTo == JobPhase.QUEUED ? loadQueue : scanQueue).add(job);
+        }
+    }
+
+    private void drainLoaded() {
+        Loaded event;
+        while ((event = loadedEvents.poll()) != null) {
+            if (event.generation() != generation) continue;
+            loading--;
+            Job job = event.job();
+            if (event.error() != null || event.chunk() == null) {
+                retry(job, JobPhase.QUEUED, "chunk load", event.error());
+                if (phase != Phase.RUNNING) return;
+            } else {
+                job.chunk = event.chunk();
+                job.phase = JobPhase.LOADED;
+                scanQueue.add(job);
+            }
+        }
+    }
+
+    private void drainScanned() {
+        Scanned event;
+        while ((event = scannedEvents.poll()) != null) {
+            if (event.generation() != generation) continue;
+            scanning--;
+            Job job = event.job();
+            if (event.error() != null) {
+                retry(job, JobPhase.LOADED, "chunk scan", event.error());
+                if (phase != Phase.RUNNING) return;
+                continue;
+            }
+            ChunkDiff.Result result = event.result();
+            cellsCompared += result.cellsCompared();
+            cellsSkipped += result.cellsSkipped();
+            if (result.count() > 0) {
+                job.writes = result.offsets();
+                job.writeCount = result.count();
+                job.writeCursor = 0;
+                job.blocksChanged = true;
+                job.phase = JobPhase.WRITING;
+                writeQueue.add(job);
+            } else {
+                afterBlocks(job);
+            }
+        }
+    }
+
+    private void startLoads(WorkBudget budget) {
+        while (loading < options.maxChunksInFlight() && !loadQueue.isEmpty() && budget.canStartChunk()) {
+            Job job = loadQueue.poll();
             try {
-                chunkTickets.computeIfAbsent(dispatch.pos(),
-                        pos -> deps.tickets().acquire(ticketKey(world, pos)));
-            } catch (RuntimeException exception) {
-                handleChunkLoadFailure(dispatch, "chunk " + dispatch.pos()
-                        + " could not be ticketed: " + exception.getMessage());
+                if (!job.leased) {
+                    tickets.acquire(new TicketKey(world.getUID(), job.pos.x(), job.pos.z()));
+                    job.leased = true;
+                }
+            } catch (RuntimeException e) {
+                finish(Phase.FAILED, "could not ticket chunk " + job.pos + ": " + e.getMessage());
                 return;
             }
-            pendingLoads++;
-            loadingChunks.add(dispatch.pos());
-            final Dispatch current = dispatch;
-            final long dispatchedGeneration = generation;
-            final WorkBudget dispatchBudget = budget;
-            try {
-                deps.loader().load(world, current.pos().x(), current.pos().z())
-                        .whenComplete((chunk, error) -> {
-                            try {
-                                Runnable task = () -> {
-                                    try {
-                                        if (dispatchedGeneration != generation || !restoring
-                                                || queue.failed() || queue.cancelled()) return;
-                                        if (error != null) {
-                                            handleChunkLoadFailure(current, "chunk " + current.pos()
-                                                    + " failed to load: " + error.getMessage());
-                                        } else {
-                                            processChunk(world, chunk, current, policy, dispatchBudget);
-                                        }
-                                    } catch (RuntimeException exception) {
-                                        handleChunkLoadFailure(current, "chunk " + current.pos()
-                                                + " restore failed: " + exception.getMessage());
-                                    } finally {
-                                        // The ticket remains held through final verification/repair.
-                                        if (dispatchedGeneration == generation) {
-                                            pendingLoads = Math.max(0, pendingLoads - 1);
-                                            loadingChunks.remove(current.pos());
-                                            if (restoring && !queue.cancelled()) maybeFinish();
-                                        }
-                                    }
-                                };
-                                deps.runner().run(task);
-                            } catch (RuntimeException exception) {
-                                // The scheduler rejected the handoff: the task never ran. Ignore
-                                // stale generations; cancel() already released their ticket.
-                                if (dispatchedGeneration != generation || !restoring
-                                        || queue.failed() || queue.cancelled()) return;
-                                synchronized (handoffRejections) {
-                                    handoffRejections.add(
-                                            new SchedulerRejection(current, dispatchedGeneration));
-                                }
-                            }
-                        });
-            } catch (RuntimeException exception) {
-                // Keep the lease for the retry; it is released only at a terminal state.
-                pendingLoads = Math.max(0, pendingLoads - 1);
-                loadingChunks.remove(current.pos());
-                handleChunkLoadFailure(current, "chunk " + current.pos()
-                        + " load could not be queued: " + exception.getMessage());
-                return;
-            }
+            final int gen = generation;
+            job.phase = JobPhase.LOADING;
+            loading++;
             budget.recordChunk();
+            world.getChunkAtAsync(job.pos.x(), job.pos.z()).whenComplete(
+                    (chunk, error) -> loadedEvents.add(new Loaded(gen, job, chunk, error)));
         }
     }
 
-    /** Processes load callbacks whose scheduler handoff was rejected, on the main thread. */
-    private void drainHandoffRejections() {
-        List<SchedulerRejection> pending;
-        synchronized (handoffRejections) {
-            pending = new ArrayList<>(handoffRejections);
-            handoffRejections.clear();
-        }
-        for (SchedulerRejection rejection : pending) {
-            if (queue.failed() || queue.cancelled()) continue;
-            if (rejection.generation() != generation) continue;
-            // Keep the lease while this chunk dispatch is retried.
-            pendingLoads = Math.max(0, pendingLoads - 1);
-            loadingChunks.remove(rejection.dispatch().pos());
-            handleChunkLoadFailure(rejection.dispatch(), "chunk " + rejection.dispatch().pos()
-                    + " load could not be scheduled");
-        }
-    }
-
-    private void processChunk(World world, Chunk loaded, Dispatch dispatch, Policy policy,
-                              WorkBudget dispatchBudget) {
-        if (queue.failed() || queue.cancelled()) return;
-        ChunkPos pos = dispatch.pos();
-        if (loaded == null) {
-            handleChunkLoadFailure(dispatch, "chunk " + pos + " was not loaded in the restore callback");
-            return;
-        }
-        loadedChunks.put(pos, loaded);
-        WorkBudget work = budgetForCallback(dispatchBudget, policy);
-        ArenaSnapshot.ChunkCells cells = snapshot.chunkCellsView(pos);
-        List<String> palette = snapshot.palette();
-        int x0 = Math.max(snapshot.minX(), pos.x() * ArenaSnapshot.CHUNK_SIZE);
-        int x1 = Math.min(snapshot.maxX(), pos.x() * ArenaSnapshot.CHUNK_SIZE + ArenaSnapshot.CHUNK_SIZE - 1);
-        int z0 = Math.max(snapshot.minZ(), pos.z() * ArenaSnapshot.CHUNK_SIZE);
-        int z1 = Math.min(snapshot.maxZ(), pos.z() * ArenaSnapshot.CHUNK_SIZE + ArenaSnapshot.CHUNK_SIZE - 1);
-        int spanX = x1 - x0 + 1;
-        int spanZ = z1 - z0 + 1;
-        int minY = snapshot.minY();
-        int done = 0;
-        List<Long> writtenHere = new ArrayList<>();
-        for (long packed : dispatch.writes()) {
-            // Reads are bounded by the time budget only; blocks-per-tick governs writes.
-            if (!work.canContinue()) break;
-            int x = BlockKey.unpackX(packed);
-            int y = BlockKey.unpackY(packed);
-            int z = BlockKey.unpackZ(packed);
-            int offset = ((y - minY) * spanZ + (z - z0)) * spanX + (x - x0);
-            String target = offset >= 0 && offset < cells.size()
-                    ? palette.get(cells.get(offset)) : null;
-            String current = stateReader.stateAt(loaded, x, y, z);
-            if (current == null) {
-                // The section could not be read: fail the chunk, never treat it as a clean skip.
-                stateReadFailureCount++;
-                handleChunkLoadFailure(dispatch, "chunk " + pos + " state read failed (section unreadable)");
-                return;
+    private void startScans(WorkBudget budget) {
+        while (scanning < options.maxScansInFlight() && !scanQueue.isEmpty() && budget.canStartChunk()) {
+            Job job = scanQueue.poll();
+            ChunkSnapshot copy;
+            try {
+                if (job.chunk == null || !job.chunk.isLoaded()) {
+                    job.chunk = null;
+                    retry(job, JobPhase.QUEUED, "chunk scan (chunk was unloaded)", null);
+                    if (phase != Phase.RUNNING) return;
+                    continue;
+                }
+                copy = job.chunk.getChunkSnapshot(false, false, false, false);
+            } catch (RuntimeException e) {
+                retry(job, JobPhase.LOADED, "chunk snapshot", e);
+                if (phase != Phase.RUNNING) return;
+                continue;
             }
-            if (!Objects.equals(current, target)) {
-                if (!work.canWriteBlock()) break;
-                String state = target == null ? ArenaSnapshot.AIR : target;
-                deps.writer().write(world, loaded, packed, state, false);
-                work.recordBlock();
-                writtenHere.add(packed);
-            }
-            done++;
-        }
-        // The cursor only advances for cells whose compare/write work is done.
-        if (done > 0) queue.advance(pos, done);
-        if (!writtenHere.isEmpty() && chunksWithWrites.add(pos)) writtenChunks++;
-    }
-
-    private void handleChunkLoadFailure(Dispatch dispatch, String reason) {
-        if (queue.failed() || queue.cancelled()) return;
-        loadFailureCount++;
-        int attempts = loadAttempts.merge(dispatch.pos(), 1, Integer::sum);
-        if (attempts < MAX_CHUNK_LOAD_ATTEMPTS) {
-            if (logger != null) {
-                logger.warning("Arena restore: retrying chunk " + dispatch.pos()
-                        + " after failure (attempt " + attempts + "/" + MAX_CHUNK_LOAD_ATTEMPTS
-                        + "): " + reason);
-            }
-            return;
-        }
-        fail(reason);
-    }
-
-    private void runVerifyWork(WorkBudget budget) {
-        if (!verifyRoundOpen) openVerifyRound();
-        for (ChunkPos pos : snapshot.chunkPositions()) {
-            ArenaVerification.ChunkScan scan = roundScans.get(pos);
-            if (scan == null || scan.done()) continue;
-            stepScan(scan, budget);
-        }
-        if (verifyRoundOpen && allRoundScansDone()) closeVerifyRound();
-    }
-
-    private boolean allRoundScansDone() {
-        for (ChunkPos pos : snapshot.chunkPositions()) {
-            ArenaVerification.ChunkScan scan = roundScans.get(pos);
-            if (scan == null || !scan.done()) return false;
-        }
-        return true;
-    }
-
-    private void openVerifyRound() {
-        verifyRoundOpen = true;
-        roundScans.clear();
-        unreadableCells.clear();
-        roundMismatches.clear();
-        for (ChunkPos pos : snapshot.chunkPositions()) {
-            roundScans.put(pos, new ArenaVerification.ChunkScan(snapshot, pos));
-        }
-    }
-
-    /** Drives the resumable write-free scan until it is done or the budget is exhausted. */
-    private void stepScan(ArenaVerification.ChunkScan scan, WorkBudget budget) {
-        while (!scan.done()) {
-            if (!budget.canContinue()) break;
-            if (!scan.step(verifyProbe, budget::canContinue, 128)) break;
-        }
-    }
-
-    private void closeVerifyRound() {
-        verifyRoundOpen = false;
-        if (!unreadableCells.isEmpty()) {
-            stateReadFailureCount += unreadableCells.size();
-            fail("verify scan could not read " + unreadableCells.size() + " cells");
-            return;
-        }
-
-        roundMismatches.clear();
-        for (ChunkPos pos : snapshot.chunkPositions()) {
-            ArenaVerification.ChunkScan scan = roundScans.get(pos);
-            if (scan != null && scan.done()) roundMismatches.addAll(scan.mismatches());
-        }
-
-        if (roundMismatches.isEmpty()) {
-            for (ChunkPos pos : snapshot.chunkPositions()) {
-                if (queue.phaseOf(pos) == ArenaRestoreQueue.Phase.VERIFY) queue.recordChunkDone(pos);
-            }
-            if (queue.allChunksComplete()) maybeFinish();
-            return;
-        }
-
-        if (repairPassCount >= MAX_REPAIR_PASSES) {
-            fail("chunk repair limit exhausted after " + repairPassCount + " completed repair passes");
-            return;
-        }
-
-        // Copy once into an indexed queue. The cursor is retained between restoreStep calls,
-        // so a large mismatch set cannot be silently truncated by the per-tick budget.
-        repairQueue.clear();
-        repairQueue.addAll(roundMismatches);
-        repairCursor = 0;
-        roundScans.clear();
-        unreadableCells.clear();
-    }
-
-    /** Processes as much of the persistent repair queue as this tick's budget permits. */
-    private void runRepairWork(WorkBudget work) {
-        while (repairCursor < repairQueue.size() && work.canContinue()) {
-            long packed = repairQueue.get(repairCursor);
-            int x = BlockKey.unpackX(packed);
-            int y = BlockKey.unpackY(packed);
-            int z = BlockKey.unpackZ(packed);
-
-            String target = snapshot.stateAt(x, y, z);
-            Chunk chunk = chunkFor(x, z);
-            if (target == null || chunk == null) {
-                fail("repair could not resolve snapshot state or loaded chunk at "
-                        + x + "," + y + "," + z);
-                return;
-            }
-
-            String current = stateReader.stateAt(chunk, x, y, z);
-            if (current == null) {
-                stateReadFailureCount++;
-                fail("repair could not read block state at " + x + "," + y + "," + z);
-                return;
-            }
-
-            if (!Objects.equals(current, target)) {
-                if (!work.canWriteBlock()) break;
+            final int gen = generation;
+            final ArenaSnapshot target = snapshot;
+            final ChunkDiff.CellComparer comparer = new PaperChunkComparer(copy, palette);
+            final int minY = worldMinY;
+            job.phase = JobPhase.SCANNING;
+            scanning++;
+            budget.recordChunk();
+            executor().execute(() -> {
                 try {
-                    deps.writer().write(world(), chunk, packed, target, false);
-                } catch (RuntimeException exception) {
-                    // Repair is the recovery path for a failed verification: a throw here must
-                    // fail the restore (releasing tickets), never escape the tick or advance the
-                    // cursor.
-                    fail("repair write failed at " + x + "," + y + "," + z + ": "
-                            + exception.getMessage());
-                    return;
+                    scannedEvents.add(new Scanned(gen, job,
+                            ChunkDiff.scan(target, job.pos, minY, comparer), null));
+                } catch (Throwable t) {
+                    scannedEvents.add(new Scanned(gen, job, null, t));
                 }
-                work.recordBlock();
+            });
+        }
+    }
+
+    private void applyWrites(WorkBudget budget) {
+        while (!writeQueue.isEmpty() && budget.canContinue()) {
+            Job job = writeQueue.peek();
+            while (job.writeCursor < job.writeCount && budget.canWriteBlock()) {
+                int offset = job.writes[job.writeCursor++];
+                int y = job.layout.y(offset);
+                job.chunk.getBlock(job.layout.x(offset) & 15, y, job.layout.z(offset) & 15)
+                        .setBlockData(palette.data[job.cells.get(offset)], false);
+                budget.recordBlock();
+                blocksWritten++;
             }
-            repairCursor++;
-        }
-
-        if (repairCursor >= repairQueue.size()) {
-            repairPassCount++;
-            repairQueue.clear();
-            repairCursor = 0;
-            roundMismatches.clear();
-            // A fresh, complete verification generation is required after every repair.
-            verifyRoundOpen = false;
-            roundScans.clear();
-            unreadableCells.clear();
+            if (job.writeCursor < job.writeCount) return; // budget spent; resume next tick
+            writeQueue.poll();
+            job.writes = null;
+            afterBlocks(job);
         }
     }
 
-    private Chunk chunkFor(int x, int z) {
-        return loadedChunks.get(new ChunkPos(x >> 4, z >> 4));
+    private void afterBlocks(Job job) {
+        if (job.blockEntities.isEmpty()) {
+            complete(job);
+        } else {
+            job.phase = JobPhase.BLOCK_ENTITIES;
+            job.blockEntityCursor = 0;
+            blockEntityQueue.add(job);
+        }
     }
 
-    private final ArenaVerification.StateProbe verifyProbe = (x, y, z) -> {
-        Chunk chunk = chunkFor(x, z);
-        if (chunk == null) {
-            unreadableCells.add(BlockKey.pack(x, y, z));
-            return null;
-        }
-        String state = stateReader.stateAt(chunk, x, y, z);
-        if (state == null) {
-            unreadableCells.add(BlockKey.pack(x, y, z));
-            return null;
-        }
-        return state;
-    };
-
-    private void releaseTicketsSafely() {
-        releaseTickets();
-    }
-
-    /** @return chunk keys whose ticket release failed (still tracked by the ledger for a retry) */
-    private List<String> releaseTickets() {
-        try {
-            List<String> failed = deps.tickets().releaseAll();
-            if (!failed.isEmpty()) {
-                ticketReleaseFailures += failed.size();
-                if (logger != null) {
-                    logger.warning("Arena restore: chunk ticket(s) could not be released and stay "
-                            + "tracked for a retry: " + failed);
+    private void reconcileBlockEntities(WorkBudget budget) {
+        while (!blockEntityQueue.isEmpty() && budget.canContinue()) {
+            Job job = blockEntityQueue.peek();
+            List<BlockEntityRecord> records = job.blockEntities;
+            while (job.blockEntityCursor < records.size() && budget.canContinue()) {
+                BlockEntityRecord record = records.get(job.blockEntityCursor++);
+                try {
+                    Block block = job.chunk.getBlock(record.x() & 15, record.y(), record.z() & 15);
+                    BlockState live = block.getState();
+                    if (!blockEntities.matches(live, record.data())) {
+                        job.blockEntitiesChanged = true;
+                        if (blockEntities.apply(live, record.data()) && live.update(true, false)) {
+                            blockEntitiesRestored++;
+                        } else {
+                            blockEntityIssues++;
+                        }
+                    }
+                } catch (IOException | RuntimeException e) {
+                    job.blockEntitiesChanged = true;
+                    blockEntityIssues++;
+                    logger.log(Level.WARNING, "Could not restore the block entity at " + record.x() + ","
+                            + record.y() + "," + record.z() + " in map '" + mapId + "'", e);
                 }
             }
-            return failed;
-        } catch (RuntimeException exception) {
-            ticketReleaseFailures++;
-            if (logger != null) {
-                logger.warning("Arena restore: chunk ticket release failed: " + exception.getMessage());
-            }
-            return List.of("unknown");
-        } finally {
-            chunkTickets.clear();
+            if (job.blockEntityCursor < records.size()) return;
+            blockEntityQueue.poll();
+            complete(job);
         }
     }
 
-    private boolean maybeFinish() {
-        if (!restoring || queue.cancelled()) return false;
-        if (!queue.allChunksComplete()) return false;
-        finish();
-        return true;
+    private void complete(Job job) {
+        job.phase = JobPhase.DONE;
+        job.failures = 0; // retry budget is per round, not cumulative across rounds
+        doneInRound++;
     }
 
-    private void finish() {
-        if (!restoring && phase == Phase.DONE) return;
-        restoring = false;
-        phase = Phase.DONE;
-        List<String> failedTickets = releaseTickets();
-        if (!failedTickets.isEmpty()) {
-            // The blocks are restored, but the cleanup guarantee is not met: stay locked.
-            queue.fail();
-            if (logger != null) {
-                logger.warning("Arena restore could not release " + failedTickets.size()
-                        + " chunk ticket(s); the arena stays locked: " + failedTickets);
+    // ------------------------------------------------------------------ rounds
+
+    private void startRound(List<Job> scope, boolean full) {
+        round++;
+        roundFull = full;
+        scopeSize = scope.size();
+        doneInRound = 0;
+        for (Job job : scope) {
+            job.blocksChanged = false;
+            job.blockEntitiesChanged = false;
+            if (job.chunk != null) {
+                job.phase = JobPhase.LOADED;
+                scanQueue.add(job);
+            } else {
+                job.phase = JobPhase.QUEUED;
+                loadQueue.add(job);
             }
         }
-        clearTransientState();
     }
 
-    private void fail(String reason) {
-        queue.fail();
-        restoring = false;
-        phase = Phase.DONE;
-        releaseTicketsSafely();
-        clearTransientState();
-        if (logger != null) logger.warning("Arena restore failed: " + reason);
-    }
+    private void evaluateRound() {
+        if (phase != Phase.RUNNING || doneInRound < scopeSize) return;
 
-    /** Drops per-restore working state at a terminal state; counters survive for reporting. */
-    private void clearTransientState() {
-        pendingLoads = 0;
-        loadingChunks.clear();
-        loadedChunks.clear();
-        loadAttempts.clear();
-        chunksWithWrites.clear();
-        roundScans.clear();
-        unreadableCells.clear();
-        roundMismatches.clear();
-        repairQueue.clear();
-        repairCursor = 0;
-        verifyRoundOpen = false;
-        callbackBudget = null;
-        callbackBudgetTick = -1L;
-        synchronized (handoffRejections) {
-            handoffRejections.clear();
+        List<Job> redo = new ArrayList<>();
+        boolean blocksDirty = false;
+        for (Job job : jobs) {
+            if (job.phase != JobPhase.DONE) continue;
+            if (job.blocksChanged) blocksDirty = true;
+            if (job.blocksChanged || job.blockEntitiesChanged) redo.add(job);
         }
+
+        if (redo.isEmpty()) {
+            if (roundFull || !options.fullFinalVerify()) {
+                finish(Phase.SUCCEEDED, null);
+            } else {
+                startRound(jobs, true); // independent, write-free confirmation over every chunk
+            }
+            return;
+        }
+        if (round >= options.maxRounds()) {
+            if (!blocksDirty && !options.strictBlockEntities()) {
+                logger.warning("Arena '" + mapId + "' restored, but " + redo.size()
+                        + " chunk(s) still report block entity differences; see earlier warnings.");
+                finish(Phase.SUCCEEDED, null);
+            } else {
+                finish(Phase.FAILED, "restore did not converge after " + round + " rounds ("
+                        + redo.size() + " chunk(s) still changing)");
+            }
+            return;
+        }
+        startRound(redo, false);
     }
 
-    private static String ticketKey(World world, ChunkPos pos) {
-        return world.getName() + "/" + pos.x() + "/" + pos.z();
+    private void retry(Job job, JobPhase retryTo, String what, Throwable error) {
+        job.failures++;
+        if (retryTo == JobPhase.QUEUED) loadRetries++;
+        else scanRetries++;
+        if (job.failures > options.maxChunkRetries()) {
+            finish(Phase.FAILED, what + " failed " + job.failures + " times for chunk " + job.pos
+                    + (error == null ? "" : ": " + error));
+            return;
+        }
+        if (error != null) {
+            logger.log(Level.WARNING, "Arena restore: " + what + " failed for chunk " + job.pos
+                    + " (attempt " + job.failures + "); retrying", error);
+        }
+        job.retryTo = retryTo;
+        job.retryAtTick = tick + (2L << (2 * job.failures)); // 8, 32, 128 ticks of backoff
+        job.phase = JobPhase.RETRY_WAIT;
+        retryList.add(job);
+    }
+
+    // ------------------------------------------------------------------ lifecycle
+
+    private boolean reject(String reason) {
+        lastResult = result(RestoreResult.Outcome.REJECTED, reason);
+        phase = Phase.REJECTED;
+        // A rejected restore never verified the world, so a stale CLEAN marker must not survive it.
+        if (integrity != null && mapId != null) integrity.mark(mapId, ArenaIntegrity.State.FAILED);
+        logger.severe("Arena restore for map '" + mapId + "' rejected: " + reason);
+        return false;
+    }
+
+    private void finish(Phase terminal, String reason) {
+        stopCurrent(terminal, reason);
+    }
+
+    /** Ends the current restore (if any): releases tickets, drops queues, records the result. */
+    private void stopCurrent(Phase terminal, String reason) {
+        boolean wasRunning = phase == Phase.RUNNING;
+        generation++;
+        loadQueue.clear();
+        scanQueue.clear();
+        writeQueue.clear();
+        blockEntityQueue.clear();
+        retryList.clear();
+        loadedEvents.clear();
+        scannedEvents.clear();
+        loading = 0;
+        scanning = 0;
+        List<TicketKey> stuck = tickets.releaseAll();
+        if (!stuck.isEmpty()) {
+            logger.warning("Arena restore could not release " + stuck.size()
+                    + " chunk ticket(s); they stay held until the next restore retries them.");
+        }
+        if (!wasRunning) return;
+
+        phase = terminal;
+        RestoreResult.Outcome outcome = switch (terminal) {
+            case SUCCEEDED -> RestoreResult.Outcome.SUCCESS;
+            case FAILED -> RestoreResult.Outcome.FAILED;
+            default -> RestoreResult.Outcome.CANCELLED;
+        };
+        lastResult = result(outcome, reason);
+        if (integrity != null && mapId != null) {
+            integrity.mark(mapId, switch (terminal) {
+                case SUCCEEDED -> ArenaIntegrity.State.CLEAN;
+                case FAILED -> ArenaIntegrity.State.FAILED;
+                default -> ArenaIntegrity.State.DIRTY;
+            });
+        }
+        if (terminal == Phase.FAILED) logger.severe("Arena restore for map '" + mapId + "' " + lastResult);
+        else logger.info("Arena restore for map '" + mapId + "' " + lastResult);
+        jobs = List.of();
+        snapshot = null;
+        palette = null;
+    }
+
+    private RestoreResult result(RestoreResult.Outcome outcome, String reason) {
+        long wall = startNanos == 0 ? 0 : System.nanoTime() - startNanos;
+        return new RestoreResult(outcome, reason, jobs.size(), round, blocksWritten,
+                blockEntitiesRestored, blockEntityIssues, cellsCompared, cellsSkipped,
+                loadRetries, scanRetries, mainNanos, wall);
+    }
+
+    private void resetCounters() {
+        phase = Phase.IDLE;
+        round = 0;
+        scopeSize = 0;
+        doneInRound = 0;
+        tick = 0;
+        startNanos = 0;
+        mainNanos = 0;
+        blocksWritten = 0;
+        blockEntitiesRestored = 0;
+        blockEntityIssues = 0;
+        cellsCompared = 0;
+        cellsSkipped = 0;
+        loadRetries = 0;
+        scanRetries = 0;
+        jobs = List.of();
+    }
+
+    private ExecutorService executor() {
+        if (executor == null) {
+            int threads = Math.max(1, options.workerThreads());
+            ThreadPoolExecutor pool = new ThreadPoolExecutor(threads, threads, 30L, TimeUnit.SECONDS,
+                    new LinkedBlockingQueue<>(), runnable -> {
+                        Thread thread = new Thread(runnable, "arena-restore-worker");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
+            pool.allowCoreThreadTimeOut(true);
+            executor = pool;
+        }
+        return executor;
+    }
+
+    // ------------------------------------------------------------------ tickets
+
+    private void addTicket(TicketKey key) {
+        World target = Bukkit.getWorld(key.worldId());
+        if (target == null) throw new IllegalStateException("world " + key.worldId() + " is not loaded");
+        target.addPluginChunkTicket(key.x(), key.z(), plugin);
+    }
+
+    private void removeTicket(TicketKey key) {
+        World target = Bukkit.getWorld(key.worldId());
+        if (target != null) target.removePluginChunkTicket(key.x(), key.z(), plugin);
     }
 }

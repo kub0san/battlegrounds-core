@@ -6,10 +6,12 @@ import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.configuration.ConfigurationSection;
 
-import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Logger;
 
@@ -22,6 +24,10 @@ public final class ArenaMapRegistry {
     private final Logger logger;
     private final Map<String, ArenaMap> maps = new LinkedHashMap<>();
     private String activeId = MapIds.DEFAULT_MAP_ID;
+    /** Ids removed on purpose; only these are deleted from the file on save. */
+    private final Set<String> removed = new HashSet<>();
+    /** The key each map was read under, so a differently-cased key is migrated, not duplicated. */
+    private final Map<String, String> rawKeys = new HashMap<>();
 
     public ArenaMapRegistry(Logger logger) {
         this.logger = logger;
@@ -29,6 +35,8 @@ public final class ArenaMapRegistry {
 
     public void load(ConfigurationSection root) {
         maps.clear();
+        removed.clear();
+        rawKeys.clear();
         activeId = MapIds.DEFAULT_MAP_ID;
         if (root == null) return;
 
@@ -41,11 +49,18 @@ public final class ArenaMapRegistry {
         for (String rawId : mapsNode.getKeys(false)) {
             String id = normalizeOrNull(rawId);
             if (id == null) {
-                logger.warning("Skipping unsafe arena map id '" + rawId + "' in arena.yml");
+                logger.warning("Skipping unsafe arena map id '" + rawId + "' in arena.yml; "
+                        + "the entry is left untouched in the file.");
                 continue;
             }
             ArenaMap map = readMap(id, mapsNode.getConfigurationSection(rawId));
-            if (map != null) maps.put(id, map);
+            if (map == null) {
+                logger.warning("Arena map '" + rawId + "' in arena.yml is incomplete and was not loaded; "
+                        + "the entry is left untouched in the file.");
+                continue;
+            }
+            maps.put(id, map);
+            rawKeys.put(id, rawId);
         }
         if (!maps.containsKey(activeId) && !maps.isEmpty()) {
             activeId = maps.keySet().iterator().next();
@@ -55,13 +70,25 @@ public final class ArenaMapRegistry {
     public void save(ConfigurationSection root) {
         root.set("active", activeId);
         ConfigurationSection mapsNode = root.getConfigurationSection("maps");
-        if (mapsNode != null) {
-            for (String key : new ArrayList<>(mapsNode.getKeys(false))) {
-                if (!maps.containsKey(key)) mapsNode.set(key, null);
-            }
+        if (mapsNode == null) mapsNode = root.createSection("maps");
+        // Entries that failed to load (unsafe id, incomplete) are never touched: a parse problem
+        // must not turn into silent data loss on the next save.
+        for (String id : removed) {
+            mapsNode.set(id, null);
+            String raw = rawKeys.remove(id);
+            if (raw != null) mapsNode.set(raw, null);
         }
-        mapsNode = root.createSection("maps");
-        for (ArenaMap map : maps.values()) writeMap(mapsNode.createSection(map.id()), map);
+        removed.clear();
+        for (ArenaMap map : maps.values()) {
+            String raw = rawKeys.get(map.id());
+            if (raw != null && !raw.equals(map.id())) {
+                mapsNode.set(raw, null);
+                rawKeys.put(map.id(), map.id());
+            }
+            ConfigurationSection node = mapsNode.getConfigurationSection(map.id());
+            if (node == null) node = mapsNode.createSection(map.id());
+            writeMap(node, map);
+        }
     }
 
     public String activeId() {
@@ -105,8 +132,10 @@ public final class ArenaMapRegistry {
         String normalized = normalize(id);
         if (region == null) {
             maps.remove(normalized);
+            removed.add(normalized);
         } else {
             maps.put(normalized, new ArenaMap(normalized, region, spawn));
+            removed.remove(normalized);
         }
         if (!maps.containsKey(activeId) && !maps.isEmpty()) activeId = maps.keySet().iterator().next();
     }
@@ -133,17 +162,14 @@ public final class ArenaMapRegistry {
 
         UUID worldId = null;
         String rawWorldId = node.getString("world-id", "");
-        if (rawWorldId != null && !rawWorldId.isBlank()) {
-            try {
-                worldId = UUID.fromString(rawWorldId);
-            } catch (IllegalArgumentException malformed) {
-                // A present-but-malformed identity must fail closed: silently falling back to
-                // the world name could adopt a different world's UUID than the map was built for.
-                // Only a missing/blank id gets the legacy name-based resolution below.
-                logger.severe("Arena map '" + id + "' has a malformed world-id '" + rawWorldId
-                        + "'; the map is disabled until arena.yml is repaired.");
-                return null;
-            }
+        try {
+            if (rawWorldId != null && !rawWorldId.isBlank()) worldId = UUID.fromString(rawWorldId);
+        } catch (IllegalArgumentException ignored) {
+            // Fail closed (old behaviour the rewrite regressed): a malformed world-id must not
+            // silently fall back to resolving by world name and pointing at a recreated world.
+            logger.warning("Arena map '" + id + "' has a malformed world-id '" + rawWorldId
+                    + "'; the map is not loaded.");
+            return null;
         }
         World world = null;
         if (worldId != null) {
@@ -167,9 +193,20 @@ public final class ArenaMapRegistry {
         Location spawn = null;
         ConfigurationSection spawnNode = node.getConfigurationSection("spawn");
         if (spawnNode != null) {
-            String spawnWorldName = spawnNode.getString("world", worldName);
-            World spawnWorld = spawnWorldName == null || spawnWorldName.isBlank()
-                    ? null : Bukkit.getWorld(spawnWorldName);
+            World spawnWorld = null;
+            String rawSpawnWorldId = spawnNode.getString("world-id", "");
+            try {
+                if (rawSpawnWorldId != null && !rawSpawnWorldId.isBlank()) {
+                    spawnWorld = Bukkit.getWorld(UUID.fromString(rawSpawnWorldId));
+                }
+            } catch (IllegalArgumentException ignored) {
+                // an unreadable id falls back to the world name below
+            }
+            if (spawnWorld == null) {
+                String spawnWorldName = spawnNode.getString("world", worldName);
+                spawnWorld = spawnWorldName == null || spawnWorldName.isBlank()
+                        ? null : Bukkit.getWorld(spawnWorldName);
+            }
             if (spawnWorld != null) {
                 spawn = new Location(spawnWorld,
                         spawnNode.getDouble("x"), spawnNode.getDouble("y"), spawnNode.getDouble("z"),
@@ -195,6 +232,7 @@ public final class ArenaMapRegistry {
             node.set("spawn", null);
         } else {
             node.set("spawn.world", spawn.getWorld() == null ? region.worldName() : spawn.getWorld().getName());
+            node.set("spawn.world-id", spawn.getWorld() == null ? "" : spawn.getWorld().getUID().toString());
             node.set("spawn.x", spawn.getX());
             node.set("spawn.y", spawn.getY());
             node.set("spawn.z", spawn.getZ());

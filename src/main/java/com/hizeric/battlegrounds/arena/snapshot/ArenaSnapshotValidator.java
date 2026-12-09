@@ -2,14 +2,18 @@ package com.hizeric.battlegrounds.arena.snapshot;
 
 import com.hizeric.battlegrounds.arena.ArenaRegion;
 import com.hizeric.battlegrounds.arena.BlockPosition;
-import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkCells;
-import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkPos;
 
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
 
-/** Fail-closed preflight for a snapshot, run before any arena world write. */
+/**
+ * Fail-closed preflight for a snapshot, run before any arena world write.
+ *
+ * <p>The structural guarantees (full chunk coverage, in-range palette indices, cell counts) are
+ * enforced by the {@link ArenaSnapshot} constructor, so this class only checks what depends on the
+ * live world and region: identity, bounds, height limits and that every palette state parses.</p>
+ */
 public final class ArenaSnapshotValidator {
 
     /** World identity and height limits, so validation stays pure and server-free. */
@@ -60,44 +64,6 @@ public final class ArenaSnapshotValidator {
             return ValidationResult.failure("snapshot Y span [" + snapshot.minY() + ", "
                     + snapshot.maxY() + "] is outside the world build height ["
                     + world.minY() + ", " + (world.maxYExclusive() - 1) + "]");
-        }
-
-        int minChunkX = Math.floorDiv(snapshot.minX(), ArenaSnapshot.CHUNK_SIZE);
-        int maxChunkX = Math.floorDiv(snapshot.maxX(), ArenaSnapshot.CHUNK_SIZE);
-        int minChunkZ = Math.floorDiv(snapshot.minZ(), ArenaSnapshot.CHUNK_SIZE);
-        int maxChunkZ = Math.floorDiv(snapshot.maxZ(), ArenaSnapshot.CHUNK_SIZE);
-        long expectedChunks = (long) (maxChunkX - minChunkX + 1) * (maxChunkZ - minChunkZ + 1);
-        if (snapshot.chunkPositions().size() != expectedChunks) {
-            return ValidationResult.failure("snapshot chunk coverage is incomplete: expected "
-                    + expectedChunks + " chunks, got " + snapshot.chunkPositions().size());
-        }
-        for (ChunkPos pos : snapshot.chunkPositions()) {
-            if (pos.x() < minChunkX || pos.x() > maxChunkX || pos.z() < minChunkZ || pos.z() > maxChunkZ) {
-                return ValidationResult.failure("snapshot chunk " + pos + " is outside the expected grid");
-            }
-        }
-        for (int cx = minChunkX; cx <= maxChunkX; cx++) {
-            for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
-                ChunkPos pos = new ChunkPos(cx, cz);
-                ChunkCells cells = snapshot.chunkCellsView(pos);
-                int expected = snapshot.cellsInChunk(pos);
-                if (cells == null || cells.size() != expected) {
-                    return ValidationResult.failure("missing or incomplete snapshot chunk " + pos
-                            + ": expected " + expected + " cells, got "
-                            + (cells == null ? "none" : cells.size()));
-                }
-            }
-        }
-
-        int paletteSize = snapshot.palette().size();
-        for (ChunkPos pos : snapshot.chunkPositions()) {
-            ChunkCells cells = snapshot.chunkCellsView(pos);
-            for (int cell = 0; cell < cells.size(); cell++) {
-                int index = cells.get(cell);
-                if (index < 0 || index >= paletteSize) {
-                    return ValidationResult.failure("palette index " + index + " out of range at " + pos);
-                }
-            }
         }
 
         if (paletteParses != null) {

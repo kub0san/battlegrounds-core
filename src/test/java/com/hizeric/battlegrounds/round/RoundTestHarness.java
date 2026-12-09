@@ -70,7 +70,7 @@ public final class RoundTestHarness {
             throw new UncheckedIOException(e);
         }
         status = new ArenaStatus(store, snapshots);
-        protection = new ArenaProtection(settings::get, store::region);
+        protection = new ArenaProtection(settings::get, store::region, plugin);
         server.getPluginManager().registerEvents(protection, plugin);
         credits = new CreditService(settings::get);
         loadouts = new LoadoutService(settings::get);

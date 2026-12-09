@@ -4,6 +4,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.WorldCreator;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -41,15 +42,17 @@ public final class ArenaStore {
         if (!folder.exists() && !folder.mkdirs()) {
             plugin.getLogger().warning("Could not create arena folder " + folder);
         }
+        root = new YamlConfiguration();
         if (file.isFile()) {
+            YamlConfiguration loaded = new YamlConfiguration();
             try {
-                root = YamlConfiguration.loadConfiguration(file);
-            } catch (RuntimeException e) {
-                plugin.getLogger().log(Level.SEVERE, "Could not load battleground/arena.yml; starting fresh.", e);
-                root = new YamlConfiguration();
+                // load(File) throws on malformed YAML; loadConfiguration(File) would swallow the
+                // error and hand back an empty config that the next save() writes over the file.
+                loaded.load(file);
+                root = loaded;
+            } catch (IOException | InvalidConfigurationException | RuntimeException e) {
+                quarantineCorruptFile(e);
             }
-        } else {
-            root = new YamlConfiguration();
         }
         maps.load(root);
         for (String id : maps.ids()) {
@@ -58,14 +61,49 @@ public final class ArenaStore {
         }
     }
 
+    /** Moves an unreadable arena.yml aside so it can be repaired by hand and is never overwritten. */
+    private void quarantineCorruptFile(Exception cause) {
+        File aside = new File(folder, "arena.yml.corrupt-" + System.currentTimeMillis());
+        try {
+            Files.move(file.toPath(), aside.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            plugin.getLogger().log(Level.SEVERE, "battleground/arena.yml could not be read and was moved to "
+                    + aside.getName() + "; starting with an empty arena configuration. "
+                    + "Fix the file and restore it to recover your maps.", cause);
+        } catch (IOException moveFailure) {
+            plugin.getLogger().log(Level.SEVERE, "battleground/arena.yml could not be read and could not be "
+                    + "moved aside; it will be overwritten on the next save. Copy it now.", cause);
+        }
+    }
+
+    /** True when {@code name} is a plain world folder name inside the server's world container. */
+    private static boolean isSafeWorldFolder(File container, String name) {
+        if (name.contains("..") || name.startsWith("/") || name.startsWith("\\") || name.indexOf(':') >= 0) {
+            return false;
+        }
+        try {
+            File candidate = new File(container, name).getCanonicalFile();
+            return candidate.getPath().startsWith(container.getCanonicalPath() + File.separator);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     /** Resolves (and if needed loads) the map world once at enable/reload. */
     private void resolveWorld(ArenaRegion region) {
         if (region.world() != null) return;
         String worldName = region.worldName();
         if (worldName == null || worldName.isBlank()) return;
-        File worldFolder = new File(Bukkit.getWorldContainer(), worldName);
-        if (!worldFolder.isDirectory()) {
-            plugin.getLogger().warning("Arena world '" + worldName + "' does not exist on disk.");
+        File container = Bukkit.getWorldContainer();
+        if (!isSafeWorldFolder(container, worldName)) {
+            plugin.getLogger().warning("Refusing to load arena world '" + worldName
+                    + "': it is not a plain folder inside the world container.");
+            return;
+        }
+        File worldFolder = new File(container, worldName);
+        // level.dat marks a real world; without it createWorld would generate a brand new one here.
+        if (!new File(worldFolder, "level.dat").isFile()) {
+            plugin.getLogger().warning("Arena world '" + worldName + "' does not exist on disk"
+                    + " (no level.dat); it was not created.");
             return;
         }
         try {
@@ -90,6 +128,14 @@ public final class ArenaStore {
             Files.createDirectories(folder.toPath());
             temp = Files.createTempFile(folder.toPath(), "arena.yml-", ".tmp");
             root.save(temp.toFile());
+            if (file.isFile()) {
+                try {
+                    Files.copy(file.toPath(), new File(folder, "arena.yml.bak").toPath(),
+                            StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException e) {
+                    plugin.getLogger().log(Level.WARNING, "Could not back up arena.yml before saving.", e);
+                }
+            }
             try {
                 Files.move(temp, file.toPath(), StandardCopyOption.REPLACE_EXISTING,
                         StandardCopyOption.ATOMIC_MOVE);
@@ -185,7 +231,8 @@ public final class ArenaStore {
 
     /**
      * Applies the change in memory, persists it, and reverts to the previous state when the save
-     * fails, so memory and disk never disagree.
+     * fails, so memory and disk never disagree. (The rewrite dropped this and left changes
+     * memory-only; restored.)
      */
     private boolean persistOrRevert(String mapId, ArenaRegion region, Location spawn) {
         ArenaMap previous = maps.map(mapId);

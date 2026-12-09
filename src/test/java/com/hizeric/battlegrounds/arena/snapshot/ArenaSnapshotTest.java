@@ -13,11 +13,11 @@ class ArenaSnapshotTest {
 
     @Test
     void stateAtWalksTheChunkGridInZxyOrder() {
-        int[] cells = {0, 1, 2, 3, 4, 5, 6, 7}; // y outer, z middle, x inner for a 2x2x2 region
-        ArenaSnapshot snapshot = new ArenaSnapshot("default", "world", 0, 60, 0, 1, 61, 1, 123L,
+        short[] cells = {0, 1, 2, 3, 4, 5, 6, 7}; // y outer, z middle, x inner for a 2x2x2 region
+        ArenaSnapshot snapshot = ArenaSnapshot.of("default", "world", 0, 60, 0, 1, 61, 1, 123L,
                 List.of("minecraft:air", "minecraft:stone", "minecraft:dirt", "minecraft:grass_block",
                         "minecraft:sand", "minecraft:water", "minecraft:lava", "minecraft:glass"),
-                Map.of(new ArenaSnapshot.ChunkPos(0, 0), cells));
+                Map.of(new ArenaSnapshot.ChunkPos(0, 0), cells), List.of());
 
         assertEquals("minecraft:air", snapshot.stateAt(0, 60, 0));
         assertEquals("minecraft:dirt", snapshot.stateAt(0, 60, 1));
@@ -27,9 +27,9 @@ class ArenaSnapshotTest {
 
     @Test
     void rejectsInvertedBounds() {
-        assertThrows(IllegalArgumentException.class, () -> new ArenaSnapshot("m", "w",
+        assertThrows(IllegalArgumentException.class, () -> ArenaSnapshot.of("m", "w",
                 10, 60, 0, 0, 61, 1, 0L, List.of("minecraft:air"),
-                Map.of(new ArenaSnapshot.ChunkPos(0, 0), new int[]{1})));
+                Map.of(new ArenaSnapshot.ChunkPos(0, 0), new short[]{1}), List.of()));
     }
 
     @Test
@@ -39,16 +39,16 @@ class ArenaSnapshotTest {
 
     @Test
     void nonSolidBlocksAreNotAir() {
-        ArenaSnapshot snapshot = new ArenaSnapshot("default", "world", 0, 60, 0, 0, 60, 0, 1L,
-                List.of("minecraft:torch"), Map.of(new ArenaSnapshot.ChunkPos(0, 0), new int[]{0}));
+        ArenaSnapshot snapshot = ArenaSnapshot.of("default", "world", 0, 60, 0, 0, 60, 0, 1L,
+                List.of("minecraft:torch"), Map.of(new ArenaSnapshot.ChunkPos(0, 0), new short[]{0}), List.of());
 
         assertEquals(true, snapshot.isSolidAt(0, 60, 0));
         assertEquals(false, ArenaSnapshot.isAir("minecraft:torch"));
     }
 
     private static ArenaSnapshot snapshotAt(long capturedAt) {
-        return new ArenaSnapshot("default", "world", 0, 60, 0, 1, 60, 0, capturedAt,
+        return ArenaSnapshot.of("default", "world", 0, 60, 0, 1, 60, 0, capturedAt,
                 List.of("minecraft:air", "minecraft:stone"),
-                Map.of(new ArenaSnapshot.ChunkPos(0, 0), new int[]{0, 1}));
+                Map.of(new ArenaSnapshot.ChunkPos(0, 0), new short[]{0, 1}), List.of());
     }
 }
