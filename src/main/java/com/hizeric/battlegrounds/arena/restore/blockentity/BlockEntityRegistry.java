@@ -144,7 +144,13 @@ public final class BlockEntityRegistry {
 
     private boolean legacyMatches(BlockState live, byte[] payload) throws IOException {
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload))) {
-            BlockEntityHandler handler = byId(in.readUTF());
+            String id = in.readUTF();
+            // Pre-split inventory payloads fold loot fields into the inventory segment.
+            if ("inventory".equals(id)) {
+                return live instanceof io.papermc.paper.block.TileStateInventoryHolder
+                        && InventoryEntityHandler.matchesLegacy(live, in);
+            }
+            BlockEntityHandler handler = byId(id);
             if (handler == null) return true;
             return handler.supports(live) && handler.matches(live, in);
         }
@@ -152,7 +158,12 @@ public final class BlockEntityRegistry {
 
     private boolean legacyApply(BlockState live, byte[] payload) throws IOException {
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload))) {
-            BlockEntityHandler handler = byId(in.readUTF());
+            String id = in.readUTF();
+            if ("inventory".equals(id)) {
+                if (!(live instanceof io.papermc.paper.block.TileStateInventoryHolder)) return false;
+                return InventoryEntityHandler.applyLegacy(live, in);
+            }
+            BlockEntityHandler handler = byId(id);
             if (handler == null || !handler.supports(live)) return false;
             return handler.apply(live, in);
         }
