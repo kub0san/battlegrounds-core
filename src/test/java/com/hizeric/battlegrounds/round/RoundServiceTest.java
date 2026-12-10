@@ -13,7 +13,9 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.event.player.PlayerTeleportEvent.TeleportCause;
 import org.bukkit.inventory.ItemStack;
 import net.kyori.adventure.text.Component;
 import org.junit.jupiter.api.AfterEach;
@@ -300,6 +302,104 @@ class RoundServiceTest {
         assertTrue(harness.service.startRound());
 
         assertEquals("arena", admin.getWorld().getName());
+    }
+
+    // -- Boundary confinement while RUNNING (issue 03): every cause, admins included,
+    //    is confined as a participant; non-participant admins may still enter to moderate.
+
+    private Location insideArena() {
+        return new Location(harness.world, 8, 65, 8);
+    }
+
+    private Location outsideArena() {
+        return new Location(harness.hubWorld, 0, 64, 0);
+    }
+
+    private PlayerTeleportEvent callTeleport(PlayerMock player, Location to, TeleportCause cause) {
+        var event = new PlayerTeleportEvent(player, player.getLocation(), to, cause);
+        harness.server.getPluginManager().callEvent(event);
+        return event;
+    }
+
+    @Test
+    void participantPluginTeleportOutCancelled() {
+        assertTrue(harness.service.join(harness.player));
+        Location atSpawn = harness.player.getLocation().clone();
+
+        assertTrue(callTeleport(harness.player, outsideArena(), TeleportCause.PLUGIN).isCancelled());
+        assertEquals(atSpawn, harness.player.getLocation());
+        assertTrue(harness.service.round().isParticipant(harness.player.getUniqueId()));
+
+        // End-to-end: a real teleport attempt is refused and the player stays put.
+        assertFalse(harness.player.teleport(outsideArena(), TeleportCause.PLUGIN));
+        assertTrue(harness.service.activeRegion().containsHorizontal(harness.player.getLocation()));
+        assertTrue(harness.service.round().isParticipant(harness.player.getUniqueId()));
+    }
+
+    @Test
+    void adminParticipantTeleportOutCancelled() {
+        harness.player.setOp(true);
+        assertTrue(harness.player.hasPermission("battlegrounds.admin"));
+        assertTrue(harness.service.join(harness.player));
+
+        assertTrue(callTeleport(harness.player, outsideArena(), TeleportCause.PLUGIN).isCancelled());
+        assertTrue(harness.service.activeRegion().containsHorizontal(harness.player.getLocation()));
+        assertTrue(harness.service.round().isParticipant(harness.player.getUniqueId()));
+    }
+
+    @Test
+    void adminNonParticipantTeleportInAllowed() {
+        PlayerMock admin = harness.server.addPlayer();
+        admin.teleport(outsideArena());
+        admin.setOp(true);
+        assertTrue(admin.hasPermission("battlegrounds.admin"));
+        assertTrue(harness.service.join(harness.player));
+
+        assertFalse(callTeleport(admin, insideArena(), TeleportCause.PLUGIN).isCancelled());
+    }
+
+    @Test
+    void participantTeleportWithinArenaAllowed() {
+        assertTrue(harness.service.join(harness.player));
+
+        assertFalse(callTeleport(harness.player,
+                new Location(harness.world, 3, 65, 3), TeleportCause.PLUGIN).isCancelled());
+    }
+
+    @Test
+    void participantPearlTeleportOutCancelled() {
+        assertTrue(harness.service.join(harness.player));
+
+        assertTrue(callTeleport(harness.player, outsideArena(),
+                TeleportCause.ENDER_PEARL).isCancelled());
+        assertTrue(harness.service.round().isParticipant(harness.player.getUniqueId()));
+    }
+
+    @Test
+    void nonParticipantTeleportInCancelledWhileRunning() {
+        PlayerMock outsider = harness.server.addPlayer();
+        outsider.teleport(outsideArena());
+        assertTrue(harness.service.join(harness.player));
+
+        assertTrue(callTeleport(outsider, insideArena(), TeleportCause.PLUGIN).isCancelled());
+    }
+
+    @Test
+    void teleportOutUnaffectedWhenNotRunning() {
+        harness.player.teleport(insideArena());
+        assertEquals(RoundState.IDLE, harness.service.round().state());
+
+        assertFalse(callTeleport(harness.player, outsideArena(), TeleportCause.PLUGIN).isCancelled());
+    }
+
+    @Test
+    void moveCrossingCancelled() {
+        assertTrue(harness.service.join(harness.player));
+        var event = new PlayerMoveEvent(harness.player, harness.player.getLocation(),
+                new Location(harness.world, 20, 65, 8));
+        harness.server.getPluginManager().callEvent(event);
+
+        assertTrue(event.isCancelled());
     }
 
     @Test

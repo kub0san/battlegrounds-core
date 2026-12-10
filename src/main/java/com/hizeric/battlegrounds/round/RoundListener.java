@@ -110,9 +110,8 @@ public final class RoundListener implements Listener {
     }
 
     /**
-     * Spatially enforces participation while a round runs: a participant cannot leave the
-     * footprint (and keep round state elsewhere), and a non-participant cannot walk in.
-     * Administrators are exempt; the arena's own deploy teleport is exempted explicitly.
+     * Spatially enforces participation while a round runs; see {@link #boundary} for the
+     * confinement contract. The arena's own deploy teleport is exempted explicitly.
      */
     @EventHandler(ignoreCancelled = true)
     public void onMove(PlayerMoveEvent event) {
@@ -127,12 +126,18 @@ public final class RoundListener implements Listener {
         boundary(event, event.getPlayer(), event.getFrom(), event.getTo());
     }
 
+    /**
+     * Confinement contract while RUNNING: any-cause teleport or movement exiting the
+     * footprint is cancelled for every participant, administrators included — {@code /bg
+     * leave} is the only exit. Cross-plugin teleports (RTP, TPA, spawn, ender pearl, chorus)
+     * are subject to the same confinement. Non-participant administrators stay exempt on
+     * the way in so they can enter a running arena to moderate.
+     */
     private void boundary(org.bukkit.event.Cancellable event, Player player,
                           Location from, Location to) {
         if (from == null || to == null) return;
         if (rounds.round().state() != RoundState.RUNNING) return;
         if (rounds.isPendingTeleport(player)) return;
-        if (player.hasPermission("battlegrounds.admin")) return;
         ArenaRegion region = rounds.activeRegion();
         if (region == null) return;
         boolean wasIn = region.containsHorizontal(from);
@@ -142,7 +147,8 @@ public final class RoundListener implements Listener {
             event.setCancelled(true);
             player.sendMessage(MiniMessage.miniMessage().deserialize(
                     "<red>You cannot leave the arena during a round; use /bg leave."));
-        } else if (!rounds.isParticipant(player) && nowIn) {
+        } else if (!rounds.isParticipant(player) && nowIn
+                && !player.hasPermission("battlegrounds.admin")) {
             event.setCancelled(true);
             player.sendMessage(MiniMessage.miniMessage().deserialize(
                     "<red>A round is in progress in this arena."));
