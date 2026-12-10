@@ -50,7 +50,9 @@ class ArenaProtectionTest {
         region = new ArenaRegion(world.getUID(), world.getName(),
                 new BlockPosition(0, 60, 0), new BlockPosition(15, 70, 15));
         settings = new SettingsHolder(PluginSettings.defaults());
-        protection = new ArenaProtection(settings::get, () -> region, plugin);
+        protection = new ArenaProtection(
+                () -> com.hizeric.battlegrounds.arena.ArenaConfig.defaults(),
+                () -> region, plugin);
         server.getPluginManager().registerEvents(protection, plugin);
         protection.reload(snapshotWith("minecraft:stone", 1, 61, 1));
     }

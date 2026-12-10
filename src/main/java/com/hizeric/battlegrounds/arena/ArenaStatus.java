@@ -95,7 +95,7 @@ public class ArenaStatus {
         ArenaSnapshotValidator.WorldInfo info = new ArenaSnapshotValidator.WorldInfo(
                 world.getUID(), world.getName(), world.getMinHeight(), world.getMaxHeight());
         ArenaSnapshotValidator.ValidationResult validation = ArenaSnapshotValidator.validate(
-                map.id(), snapshot, region, info, state -> {
+                map.id(), snapshot, region.min(), region.max(), info, state -> {
                     try {
                         Bukkit.createBlockData(state);
                         return true;
@@ -112,8 +112,7 @@ public class ArenaStatus {
                 || (region.worldId() != null && !region.worldId().equals(spawn.getWorld().getUID()))) {
             return result(ArenaReadiness.INVALID, "deploy spawn is not in the arena world");
         }
-        // Outside the footprint would drop deploying players outside the arena (old check the
-        // rewrite dropped).
+        // Outside the footprint would drop deploying players outside the arena.
         if (!region.contains(spawn)) {
             return result(ArenaReadiness.INVALID, "deploy spawn is not inside the arena region");
         }

@@ -9,12 +9,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class ArenaChunkWorkTest {
+class ChunkWorkTest {
 
     @Test
     void timeBudgetStopsWork() {
         long[] now = {0};
-        ArenaChunkWork.WorkBudget budget = new ArenaChunkWork.WorkBudget(10, 1000, 8, () -> now[0]);
+        ChunkWork.WorkBudget budget = new ChunkWork.WorkBudget(10, 1000, 8, () -> now[0]);
         budget.beginTick();
         assertTrue(budget.canContinue());
         now[0] = 11_000_000L;
@@ -23,7 +23,7 @@ class ArenaChunkWorkTest {
 
     @Test
     void blockAndChunkCapsAreIndependent() {
-        ArenaChunkWork.WorkBudget budget = new ArenaChunkWork.WorkBudget(50, 2, 1, System::nanoTime);
+        ChunkWork.WorkBudget budget = new ChunkWork.WorkBudget(50, 2, 1, System::nanoTime);
         budget.beginTick();
         assertTrue(budget.canWriteBlock());
         budget.recordBlock();
@@ -38,10 +38,10 @@ class ArenaChunkWorkTest {
     @Test
     void ticketLedgerReleasedOnlyAfterLastLease() {
         List<String> events = new ArrayList<>();
-        ArenaChunkWork.TicketLedger<String> ledger = new ArenaChunkWork.TicketLedger<>(
+        ChunkWork.TicketLedger<String> ledger = new ChunkWork.TicketLedger<>(
                 k -> events.add("+" + k), k -> events.add("-" + k));
-        ArenaChunkWork.TicketLedger.Lease first = ledger.acquire("chunk");
-        ArenaChunkWork.TicketLedger.Lease second = ledger.acquire("chunk");
+        ChunkWork.TicketLedger.Lease first = ledger.acquire("chunk");
+        ChunkWork.TicketLedger.Lease second = ledger.acquire("chunk");
 
         first.close();
         first.close();
@@ -56,7 +56,7 @@ class ArenaChunkWorkTest {
     @Test
     void failedReleaseStaysTrackedForRetry() {
         boolean[] fail = {true};
-        ArenaChunkWork.TicketLedger<String> ledger = new ArenaChunkWork.TicketLedger<>(k -> { }, k -> {
+        ChunkWork.TicketLedger<String> ledger = new ChunkWork.TicketLedger<>(k -> { }, k -> {
             if (fail[0]) throw new IllegalStateException("boom");
         });
         ledger.acquire("chunk");

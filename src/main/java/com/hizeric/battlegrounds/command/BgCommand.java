@@ -1,7 +1,9 @@
 package com.hizeric.battlegrounds.command;
 
+import com.hizeric.battlegrounds.arena.ArenaCaptureService;
 import com.hizeric.battlegrounds.arena.ArenaProtection;
 import com.hizeric.battlegrounds.arena.ArenaReadiness;
+import com.hizeric.battlegrounds.arena.ArenaRegeneration;
 import com.hizeric.battlegrounds.arena.ArenaRegion;
 import com.hizeric.battlegrounds.arena.ArenaStatus;
 import com.hizeric.battlegrounds.arena.ArenaStore;
@@ -63,6 +65,7 @@ public final class BgCommand implements BasicCommand, Listener {
     private final SettingsHolder settings;
     private final ArenaProtection protection;
     private final ArenaStatus arenaStatus;
+    private final ArenaRegeneration arena;
     private final GuiService gui;
     private final Map<UUID, Corner> pos1 = new HashMap<>();
     private final Map<UUID, Corner> pos2 = new HashMap<>();
@@ -76,7 +79,8 @@ public final class BgCommand implements BasicCommand, Listener {
 
     public BgCommand(JavaPlugin plugin, RoundService rounds, ArenaStore arenaStore,
                      ArenaSnapshotStore snapshotStore, SettingsHolder settings,
-                     ArenaProtection protection, ArenaStatus arenaStatus, GuiService gui) {
+                     ArenaProtection protection, ArenaStatus arenaStatus, ArenaRegeneration arena,
+                     GuiService gui) {
         this.plugin = plugin;
         this.rounds = rounds;
         this.arenaStore = arenaStore;
@@ -84,6 +88,7 @@ public final class BgCommand implements BasicCommand, Listener {
         this.settings = settings;
         this.protection = protection;
         this.arenaStatus = arenaStatus;
+        this.arena = arena;
         this.gui = gui;
         this.wandKey = new NamespacedKey(plugin, "selection_wand");
     }
@@ -113,6 +118,7 @@ public final class BgCommand implements BasicCommand, Listener {
             case "round" -> round(sender, args);
             case "restore" -> restore(sender);
             case "map" -> map(sender, args);
+            case "arena" -> arenaCmd(sender, args);
             case "pos1" -> corner(sender, true);
             case "pos2" -> corner(sender, false);
             case "setregion" -> setRegion(sender);
@@ -126,7 +132,7 @@ public final class BgCommand implements BasicCommand, Listener {
     @Override
     public Collection<String> suggest(CommandSourceStack source, String[] args) {
         if (args.length <= 1) {
-            return List.of("help", "join", "leave", "market", "loadout", "round", "restore", "map",
+            return List.of("help", "join", "leave", "market", "loadout", "round", "restore", "map", "arena",
                     "pos1", "pos2", "setregion", "setspawn", "sethub", "reload");
         }
         if (args.length == 2 && args[0].equalsIgnoreCase("round")) {
@@ -137,6 +143,12 @@ public final class BgCommand implements BasicCommand, Listener {
             ids.add("capture");
             ids.add("set");
             return ids;
+        }
+        if (args.length == 2 && args[0].equalsIgnoreCase("arena")) {
+            return List.of("status", "capture");
+        }
+        if (args.length == 3 && args[0].equalsIgnoreCase("arena") && args[1].equalsIgnoreCase("capture")) {
+            return List.of("stage", "confirm", "cancel");
         }
         return List.of();
     }
@@ -155,6 +167,8 @@ public final class BgCommand implements BasicCommand, Listener {
         msg(sender, "<white>/bg map [id] <gray>- list or switch maps");
         msg(sender, "<white>/bg map set [name] <gray>- create a map from your selection (wand given if none)");
         msg(sender, "<white>/bg map capture <gray>- save the active map snapshot");
+        msg(sender, "<white>/bg arena status <gray>- integrity, writer and last restore");
+        msg(sender, "<white>/bg arena capture stage|confirm|cancel <gray>- preview a capture, then promote it");
         msg(sender, "<white>/bg pos1 | pos2 | setregion");
         msg(sender, "<white>/bg setspawn | sethub | reload");
     }
@@ -274,6 +288,78 @@ public final class BgCommand implements BasicCommand, Listener {
             }
         } catch (IOException e) {
             msg(sender, "<red>Capture failed: " + e.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------ arena status / staged capture
+
+    private void arenaCmd(CommandSender sender, String[] args) {
+        if (!requireAdmin(sender)) return;
+        if (arena == null) {
+            msg(sender, "<red>Arena subsystem is not available.");
+            return;
+        }
+        if (args.length < 2) {
+            for (String line : arena.statusLines()) msg(sender, "<gray>" + line.replace("<", "\\<"));
+            return;
+        }
+        switch (args[1].toLowerCase(Locale.ROOT)) {
+            case "status" -> {
+                for (String line : arena.statusLines()) msg(sender, "<gray>" + line.replace("<", "\\<"));
+            }
+            case "capture" -> arenaCapture(sender, args);
+            default -> msg(sender, "<yellow>Usage: /bg arena status|capture stage|confirm|cancel");
+        }
+    }
+
+    private void arenaCapture(CommandSender sender, String[] args) {
+        if (args.length < 3) {
+            msg(sender, "<yellow>Usage: /bg arena capture stage|confirm|cancel [force]");
+            return;
+        }
+        String mapId = arenaStore.activeMapId();
+        RoundState state = rounds.round().state();
+        try {
+            switch (args[2].toLowerCase(Locale.ROOT)) {
+                case "stage" -> {
+                    if (state != RoundState.IDLE && state != RoundState.LOCKED) {
+                        msg(sender, "<red>Staged capture is only allowed while idle or locked.");
+                        return;
+                    }
+                    boolean force = args.length > 3 && args[3].equalsIgnoreCase("force");
+                    ArenaCaptureService.Pending pending = arena.stageCapture(mapId, force);
+                    msg(sender, "<white>Staged capture for '<white>" + mapId + "<white>': " + pending.comparisonNote());
+                    if (pending.report() != null) {
+                        var report = pending.report();
+                        msg(sender, "<gray>Changed blocks: <white>" + report.changedBlocks());
+                        if (report.changedBlocks() > 0) {
+                            msg(sender, "<gray>Bounds of changes: <white>" + report.changedMin()
+                                    + " .. " + report.changedMax());
+                            for (var t : report.topTransitions()) {
+                                msg(sender, "<gray>  " + t.from() + " -> " + t.to() + " x" + t.count());
+                            }
+                        }
+                        var be = report.blockEntities();
+                        msg(sender, "<gray>Block entities: <white>+" + be.added() + " -" + be.removed()
+                                + " ~" + be.changed());
+                    }
+                    msg(sender, "<gray>Confirm with <white>/bg arena capture confirm<gray> (auto-expires).");
+                    if (state == RoundState.LOCKED) {
+                        msg(sender, "<yellow>Arena stays locked; run <white>/bg restore<yellow> after confirming.");
+                    }
+                }
+                case "confirm" -> {
+                    arena.confirmCapture(mapId);
+                    msg(sender, "<green>Staged capture promoted for '<white>" + mapId + "<green>'.");
+                }
+                case "cancel" -> {
+                    arena.cancelCapture(mapId);
+                    msg(sender, "<green>Staged capture discarded for '<white>" + mapId + "<green>'.");
+                }
+                default -> msg(sender, "<yellow>Usage: /bg arena capture stage|confirm|cancel [force]");
+            }
+        } catch (IOException | IllegalStateException e) {
+            msg(sender, "<red>" + e.getMessage());
         }
     }
 

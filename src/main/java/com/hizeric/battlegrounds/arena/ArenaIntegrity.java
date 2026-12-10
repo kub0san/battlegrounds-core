@@ -1,58 +1,67 @@
 package com.hizeric.battlegrounds.arena;
 
-import com.hizeric.battlegrounds.util.MapIds;
-
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
  * Persisted answer to "does the arena world still equal its snapshot?", one marker per map in
- * {@code battleground/arena/<mapId>/integrity.state}.
+ * {@code <arenaRoot>/<mapId>/integrity.state}.
  *
- * <p>The marker is what makes a server crash survivable: it flips to {@link State#DIRTY} the first
- * time anything inside the arena changes and only returns to {@link State#CLEAN} after a verified
- * restore, so a boot after a crash mid-round or mid-restore sees the truth instead of trusting a
- * valid-looking snapshot. A missing file means CLEAN (never used); an unreadable one means DIRTY
- * (fail safe). Writes only happen on a state change, so calling {@link #markDirty} from hot event
- * handlers costs one map lookup.</p>
+ * <p>Flips to {@link State#DIRTY} on the first change inside the arena and returns to
+ * {@link State#CLEAN} only after a verified restore or a confirmed capture, so a crash mid-round is
+ * detectable at boot. A missing file means CLEAN; an unreadable one means DIRTY (fail safe).</p>
  */
 public final class ArenaIntegrity {
 
     public enum State { CLEAN, DIRTY, RESTORING, FAILED }
 
     private static final String FILE = "integrity.state";
+    private static final Pattern VALID_ID = Pattern.compile("[a-z0-9_-]{1,32}");
 
     private final Path arenaRoot;
     private final Logger logger;
     private final Map<String, State> cache = new ConcurrentHashMap<>();
+    private final Function<String, State> reader = this::read;
 
     public ArenaIntegrity(Path arenaRoot, Logger logger) {
         this.arenaRoot = arenaRoot;
         this.logger = logger;
     }
 
-    public State state(String mapId) {
-        String id = key(mapId);
-        return cache.computeIfAbsent(id, this::read);
+    /** Map ids are lowercase, 1-32 chars of [a-z0-9_-]. Anything else is refused. */
+    public static String key(String mapId) {
+        String id = mapId == null ? "" : mapId.trim().toLowerCase(Locale.ROOT);
+        if (!VALID_ID.matcher(id).matches()) throw new IllegalArgumentException("unsafe arena map id: " + mapId);
+        return id;
     }
 
-    /** True when the arena may differ from its snapshot and must be restored before players deploy. */
+    public State state(String mapId) {
+        return cache.computeIfAbsent(key(mapId), reader);
+    }
+
     public boolean needsRestore(String mapId) {
         return state(mapId) != State.CLEAN;
     }
 
     /** CLEAN to DIRTY only; never downgrades RESTORING or FAILED. Cheap when already dirty. */
     public void markDirty(String mapId) {
+        // Hot path: called from block-event handlers. An already-normalized id that is cached and not
+        // CLEAN needs nothing, and costs one map lookup.
+        State cached = mapId == null ? null : cache.get(mapId);
+        if (cached != null && cached != State.CLEAN) return;
         String id = key(mapId);
-        if (cache.computeIfAbsent(id, this::read) == State.CLEAN) mark(id, State.DIRTY);
+        if (cache.computeIfAbsent(id, reader) == State.CLEAN) mark(id, State.DIRTY);
     }
 
     public void markClean(String mapId) {
@@ -69,12 +78,6 @@ public final class ArenaIntegrity {
             logger.log(Level.SEVERE, "Could not persist arena integrity '" + state + "' for map '" + id
                     + "'; a crash now would not be detected.", e);
         }
-    }
-
-    private static String key(String mapId) {
-        String normalized = MapIds.normalize(mapId);
-        if (!MapIds.isValid(normalized)) throw new IllegalArgumentException("unsafe arena map id: " + mapId);
-        return normalized;
     }
 
     private Path file(String id) {

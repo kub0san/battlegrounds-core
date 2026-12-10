@@ -1,6 +1,6 @@
 package com.hizeric.battlegrounds.arena;
 
-import com.hizeric.battlegrounds.util.MapIds;
+
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -23,7 +23,7 @@ public final class ArenaMapRegistry {
 
     private final Logger logger;
     private final Map<String, ArenaMap> maps = new LinkedHashMap<>();
-    private String activeId = MapIds.DEFAULT_MAP_ID;
+    private String activeId = ArenaMapIds.DEFAULT_MAP_ID;
     /** Ids removed on purpose; only these are deleted from the file on save. */
     private final Set<String> removed = new HashSet<>();
     /** The key each map was read under, so a differently-cased key is migrated, not duplicated. */
@@ -37,13 +37,13 @@ public final class ArenaMapRegistry {
         maps.clear();
         removed.clear();
         rawKeys.clear();
-        activeId = MapIds.DEFAULT_MAP_ID;
+        activeId = ArenaMapIds.DEFAULT_MAP_ID;
         if (root == null) return;
 
         ConfigurationSection mapsNode = root.getConfigurationSection("maps");
         if (mapsNode == null) return;
 
-        String active = normalizeOrNull(root.getString("active", MapIds.DEFAULT_MAP_ID));
+        String active = normalizeOrNull(root.getString("active", ArenaMapIds.DEFAULT_MAP_ID));
         if (active != null) activeId = active;
 
         for (String rawId : mapsNode.getKeys(false)) {
@@ -142,15 +142,15 @@ public final class ArenaMapRegistry {
 
     private String normalize(String id) {
         String normalized = normalizeOrNull(id);
-        if (normalized == null) return MapIds.DEFAULT_MAP_ID;
-        if (!MapIds.isValid(normalized)) throw new IllegalArgumentException("Invalid arena map id: " + id);
+        if (normalized == null) return ArenaMapIds.DEFAULT_MAP_ID;
+        if (!ArenaMapIds.isValid(normalized)) throw new IllegalArgumentException("Invalid arena map id: " + id);
         return normalized;
     }
 
     private static String normalizeOrNull(String id) {
-        String normalized = MapIds.normalize(id);
+        String normalized = ArenaMapIds.normalize(id);
         if (normalized == null || normalized.isEmpty()) return null;
-        return MapIds.isValid(normalized) ? normalized : null;
+        return ArenaMapIds.isValid(normalized) ? normalized : null;
     }
 
     private ArenaMap readMap(String id, ConfigurationSection node) {
@@ -165,8 +165,8 @@ public final class ArenaMapRegistry {
         try {
             if (rawWorldId != null && !rawWorldId.isBlank()) worldId = UUID.fromString(rawWorldId);
         } catch (IllegalArgumentException ignored) {
-            // Fail closed (old behaviour the rewrite regressed): a malformed world-id must not
-            // silently fall back to resolving by world name and pointing at a recreated world.
+            // Fail closed: a malformed world-id must not silently fall back to resolving by
+            // world name and pointing at a recreated world.
             logger.warning("Arena map '" + id + "' has a malformed world-id '" + rawWorldId
                     + "'; the map is not loaded.");
             return null;

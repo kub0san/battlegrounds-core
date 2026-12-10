@@ -26,6 +26,11 @@ final class PaperChunkComparer implements ChunkDiff.CellComparer {
     }
 
     @Override
+    public boolean specialAt(int x, int y, int z) {
+        return PaletteBlockData.isSpecial(chunk.getBlockType(x & 15, y, z & 15));
+    }
+
+    @Override
     public boolean sectionEmpty(int sectionIndex) {
         try {
             return chunk.isSectionEmpty(sectionIndex);

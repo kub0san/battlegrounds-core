@@ -5,6 +5,7 @@ import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkCells;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkPos;
 
 import java.util.Arrays;
+import java.util.BitSet;
 
 /**
  * Pure, server-free comparison of one snapshot chunk against a read-only view of the world. It
@@ -32,6 +33,16 @@ public final class ChunkDiff {
 
         /** True when the world section ({@code sectionIndex} counted from the world's min height) is all air. */
         boolean sectionEmpty(int sectionIndex);
+
+        /**
+         * True when the world block at this position is a block entity or point-of-interest block.
+         * Called only for cells that mismatch the snapshot, so the cost follows the damage. A section
+         * holding such a block must not be replaced wholesale, because swapping it out would leave
+         * the block's entity or POI record behind.
+         */
+        default boolean specialAt(int x, int y, int z) {
+            return false;
+        }
     }
 
     /** Geometry of one snapshot chunk: turns ZXY offsets back into world coordinates. */
@@ -46,6 +57,18 @@ public final class ChunkDiff {
             this.spanX = x1 - x0 + 1;
             this.spanZ = z1 - z0 + 1;
             this.minY = snapshot.minY();
+        }
+
+        public int spanX() {
+            return spanX;
+        }
+
+        public int spanZ() {
+            return spanZ;
+        }
+
+        public int minY() {
+            return minY;
         }
 
         public static Layout of(ArenaSnapshot snapshot, ChunkPos pos) {
@@ -71,12 +94,19 @@ public final class ChunkDiff {
         private final int count;
         private final long cellsCompared;
         private final long cellsSkipped;
+        private final BitSet specialSections;
 
-        Result(int[] offsets, int count, long cellsCompared, long cellsSkipped) {
+        Result(int[] offsets, int count, long cellsCompared, long cellsSkipped, BitSet specialSections) {
             this.offsets = offsets;
             this.count = count;
             this.cellsCompared = cellsCompared;
             this.cellsSkipped = cellsSkipped;
+            this.specialSections = specialSections;
+        }
+
+        /** World sections (counted from the world's min height) whose old contents held a special block at a mismatching cell. */
+        public BitSet specialSections() {
+            return specialSections;
         }
 
         public int[] offsets() {
@@ -110,6 +140,7 @@ public final class ChunkDiff {
         int maxY = snapshot.maxY();
 
         int[] out = new int[64];
+        BitSet special = new BitSet();
         int count = 0;
         long compared = 0;
         long skipped = 0;
@@ -142,12 +173,13 @@ public final class ChunkDiff {
                         if (!world.matches(x, y, z, cells.get(i))) {
                             if (count == out.length) out = Arrays.copyOf(out, count << 1);
                             out[count++] = i;
+                            if (!special.get(section) && world.specialAt(x, y, z)) special.set(section);
                         }
                     }
                 }
                 compared += layerSize;
             }
         }
-        return new Result(out, count, compared, skipped);
+        return new Result(out, count, compared, skipped, special);
     }
 }

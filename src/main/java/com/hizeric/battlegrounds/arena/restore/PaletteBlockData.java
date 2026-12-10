@@ -16,11 +16,27 @@ import java.util.List;
  * those the material alone decides equality, which avoids materialising a {@code BlockData} per
  * compared cell.</p>
  */
-final class PaletteBlockData {
+public final class PaletteBlockData {
 
-    final BlockData[] data;
-    final Material[] materials;
-    final boolean[] stateless;
+    public final BlockData[] data;
+    public final Material[] materials;
+    public final boolean[] stateless;
+
+    private static volatile boolean[] specialMaterials;
+
+    /** True for blocks that are block entities or points of interest. Computed once from material names. */
+    public static boolean isSpecial(Material material) {
+        boolean[] table = specialMaterials;
+        if (table == null) {
+            Material[] all = Material.values();
+            table = new boolean[all.length];
+            for (int i = 0; i < all.length; i++) {
+                table[i] = all[i].isBlock() && WritePlanner.isPoiState(all[i].name());
+            }
+            specialMaterials = table;
+        }
+        return table[material.ordinal()];
+    }
 
     private PaletteBlockData(BlockData[] data, Material[] materials, boolean[] stateless) {
         this.data = data;
@@ -29,7 +45,7 @@ final class PaletteBlockData {
     }
 
     /** @throws IllegalArgumentException when a palette state does not parse on this server */
-    static PaletteBlockData parse(ArenaSnapshot snapshot) {
+    public static PaletteBlockData parse(ArenaSnapshot snapshot) {
         List<String> palette = snapshot.palette();
         BlockData[] data = new BlockData[palette.size()];
         Material[] materials = new Material[palette.size()];

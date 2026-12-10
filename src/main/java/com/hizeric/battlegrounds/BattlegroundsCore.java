@@ -1,12 +1,8 @@
 package com.hizeric.battlegrounds;
 
-import com.hizeric.battlegrounds.arena.ArenaIntegrity;
-import com.hizeric.battlegrounds.arena.ArenaProtection;
+import com.hizeric.battlegrounds.arena.ArenaConfig;
+import com.hizeric.battlegrounds.arena.ArenaRegeneration;
 import com.hizeric.battlegrounds.arena.ArenaStatus;
-import com.hizeric.battlegrounds.arena.ArenaStore;
-import com.hizeric.battlegrounds.arena.restore.ArenaRestoreEngine;
-import com.hizeric.battlegrounds.arena.restore.blockentity.BlockEntityRegistry;
-import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import com.hizeric.battlegrounds.command.BgCommand;
 import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.config.SettingsHolder;
@@ -25,38 +21,40 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
  * Composition root. Owns the few long-lived services and hands them to each other; the round
- * lifecycle itself lives in {@link RoundService}.
+ * lifecycle itself lives in {@link RoundService}. Arena wiring is delegated to
+ * {@link ArenaRegeneration}, built here from the live {@link PluginSettings} so existing
+ * {@code arena.*} config keys keep working alongside the new {@code arena} section.
  */
 public final class BattlegroundsCore extends JavaPlugin {
 
     private RoundService rounds;
-    private ArenaRestoreEngine engine;
+    private ArenaRegeneration arena;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
         SettingsHolder settings = new SettingsHolder(PluginSettings.from(getConfig(), getLogger()));
 
-        ArenaStore arenaStore = new ArenaStore(this, new File(getDataFolder(), "battleground"));
-        arenaStore.load();
-        java.nio.file.Path arenaRoot = new File(getDataFolder(), "battleground/arena").toPath();
-        // One registry for capture and restore so both sides agree on block-entity payloads.
-        BlockEntityRegistry blockEntities = BlockEntityRegistry.withDefaults();
-        ArenaIntegrity integrity = new ArenaIntegrity(arenaRoot, getLogger());
-        ArenaSnapshotStore snapshots = new ArenaSnapshotStore(arenaRoot, getLogger(), blockEntities);
-        snapshots.setIntegrity(integrity);
-        ArenaStatus arenaStatus = new ArenaStatus(arenaStore, snapshots, integrity);
+        // Arena tuning: start from the live plugin settings (arena.* keys), then let the
+        // optional `arena:` section override/add the newer knobs (in-flight limits, NMS
+        // threshold, strict block entities...). Missing anything keeps the defaults.
+        PluginSettings live = settings.get();
+        ArenaConfig base = new ArenaConfig(
+                live.restoreMsPerTick(), live.restoreBlocksPerTick(), live.restoreChunksPerTick(),
+                ArenaConfig.defaults().chunksInFlight(), ArenaConfig.defaults().scansInFlight(),
+                ArenaConfig.defaults().workerThreads(), ArenaConfig.defaults().maxRounds(),
+                ArenaConfig.defaults().maxChunkRetries(), ArenaConfig.defaults().nmsSectionThreshold(),
+                live.protectionEnabled(), true, false);
+        List<String> warnings = new ArrayList<>();
+        ArenaConfig config = ArenaConfig.clamped(overlayArenaSection(base), warnings);
+        arena = ArenaRegeneration.start(this, new File(getDataFolder(), "battleground"), config, warnings);
+        ArenaStatus arenaStatus = arena.status();
         arenaStatus.refresh();
-
-        engine = new ArenaRestoreEngine(this, settings::get, blockEntities, integrity,
-                ArenaRestoreEngine.Options.defaults());
-        ArenaProtection protection = new ArenaProtection(settings::get, arenaStore::region, this);
-        protection.attachIntegrity(integrity, arenaStore::activeMapId);
-        getServer().getPluginManager().registerEvents(protection, this);
 
         // FFA gameplay services (all round-scoped state lives in these, not in RoundService).
         CreditService credits = new CreditService(settings::get);
@@ -67,8 +65,8 @@ public final class BattlegroundsCore extends JavaPlugin {
                 Path.of(getDataFolder().getPath(), "player-snapshots"), getLogger());
         FfaMode mode = new FfaMode(credits, loadouts, kits, market, sessions, settings::get, getLogger());
 
-        rounds = new RoundService(this, settings, arenaStore, snapshots, arenaStatus, engine,
-                protection, mode, new RestoreProgress());
+        rounds = new RoundService(this, settings, arena.store(), arena.snapshots(), arenaStatus,
+                arena.restore(), arena.protection(), mode, new RestoreProgress());
         market.bindRound(rounds::round);
 
         GuiService gui = new GuiService(this, rounds, credits, loadouts, market);
@@ -76,29 +74,39 @@ public final class BattlegroundsCore extends JavaPlugin {
 
         getServer().getPluginManager().registerEvents(new RoundListener(rounds, loadouts, gui), this);
 
-        BgCommand command = new BgCommand(this, rounds, arenaStore, snapshots, settings,
-                protection, arenaStatus, gui);
+        BgCommand command = new BgCommand(this, rounds, arena.store(), arena.snapshots(), settings,
+                arena.protection(), arenaStatus, arena, gui);
         getServer().getPluginManager().registerEvents(command, this);
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event ->
                 event.registrar().register("bg", "Battlegrounds command",
                         List.of("battleground"), command));
 
-        // Protection is inert until it is pointed at the active snapshot.
-        try {
-            String activeMap = arenaStore.activeMapId();
-            if (snapshots.exists(activeMap)) protection.reload(snapshots.load(activeMap));
-        } catch (java.io.IOException e) {
-            getLogger().log(java.util.logging.Level.WARNING,
-                    "Could not load the active arena snapshot for protection", e);
-        }
-
         rounds.enable();
+    }
+
+    /** Applies any keys present under the {@code arena:} config section over {@code base}. */
+    private ArenaConfig overlayArenaSection(ArenaConfig base) {
+        var section = getConfig().getConfigurationSection("arena");
+        if (section == null) return base;
+        ArenaConfig d = ArenaConfig.defaults();
+        return new ArenaConfig(
+                section.getInt("restore.ms-per-tick", base.msPerTick()),
+                section.getInt("restore.blocks-per-tick", base.blocksPerTick()),
+                section.getInt("restore.chunks-per-tick", base.chunksPerTick()),
+                section.getInt("restore.chunks-in-flight", base.chunksInFlight()),
+                section.getInt("restore.scans-in-flight", base.scansInFlight()),
+                section.getInt("restore.worker-threads", base.workerThreads()),
+                section.getInt("restore.max-rounds", base.maxRounds()),
+                section.getInt("restore.max-chunk-retries", base.maxChunkRetries()),
+                section.getInt("restore.nms-section-threshold", base.nmsSectionThreshold()),
+                section.getBoolean("protection.enabled", base.protectionEnabled()),
+                section.getBoolean("restore.full-final-verify", base.fullFinalVerify()),
+                section.getBoolean("restore.strict-block-entities", base.strictBlockEntities()));
     }
 
     @Override
     public void onDisable() {
         if (rounds != null) rounds.disable();
-        if (engine != null) engine.shutdown(); // stops the scan worker pool the rewrite introduced
+        if (arena != null) arena.shutdown();
     }
 }
-

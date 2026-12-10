@@ -1,17 +1,19 @@
 package com.hizeric.battlegrounds.arena.restore;
 
+import com.hizeric.battlegrounds.arena.ArenaConfig;
 import com.hizeric.battlegrounds.arena.ArenaIntegrity;
 import com.hizeric.battlegrounds.arena.ArenaRegion;
-import com.hizeric.battlegrounds.arena.restore.ArenaChunkWork.Policy;
-import com.hizeric.battlegrounds.arena.restore.ArenaChunkWork.TicketLedger;
-import com.hizeric.battlegrounds.arena.restore.ArenaChunkWork.WorkBudget;
+import com.hizeric.battlegrounds.arena.BlockPosition;
+import com.hizeric.battlegrounds.arena.restore.ChunkWork.Policy;
+import com.hizeric.battlegrounds.arena.restore.ChunkWork.TicketLedger;
+import com.hizeric.battlegrounds.arena.restore.ChunkWork.WorkBudget;
+import com.hizeric.battlegrounds.arena.restore.WritePlanner.Route;
 import com.hizeric.battlegrounds.arena.restore.blockentity.BlockEntityRegistry;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.BlockEntityRecord;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkCells;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkPos;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotValidator;
-import com.hizeric.battlegrounds.config.PluginSettings;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.ChunkSnapshot;
@@ -23,6 +25,8 @@ import org.bukkit.plugin.Plugin;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -35,50 +39,38 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Restores an arena to its snapshot with a main-thread cost proportional to what changed, not to
- * the arena's volume.
+ * Restores an arena to its snapshot with a main-thread cost that tracks what changed.
  *
- * <h2>How it works</h2>
  * <ol>
- *   <li><b>Load.</b> Every arena chunk is ticketed and loaded asynchronously (bounded in flight).</li>
- *   <li><b>Scan (off-thread).</b> The main thread takes a {@code ChunkSnapshot} copy of a loaded
- *       chunk and hands it to a worker, which runs {@link ChunkDiff#scan} against the snapshot.
- *       Whole air sections are skipped without reading a cell, and stateless blocks are compared
- *       by material only.</li>
- *   <li><b>Write (budgeted).</b> The main thread applies only the mismatching cells, bounded per
- *       tick by milliseconds, block count and chunk count ({@link ArenaChunkWork}).</li>
- *   <li><b>Block entities.</b> After a chunk's blocks are right, container contents, signs and
- *       other registered block entities are compared semantically and re-applied if they differ.</li>
- *   <li><b>Rounds.</b> Chunks that needed any change are re-scanned in the next round. The restore
- *       succeeds only when a round over <em>all</em> chunks finds nothing to change (when
- *       {@link Options#fullFinalVerify} is on, which is the default), so success always means a
- *       complete, independent verification pass came back clean.</li>
+ *   <li><b>Load.</b> Arena chunks are ticketed and loaded asynchronously, bounded in flight.</li>
+ *   <li><b>Scan (worker).</b> The main thread copies a loaded chunk; a worker diffs the copy against
+ *       the snapshot with {@link ChunkDiff}, skipping air sections without reading cells.</li>
+ *   <li><b>Plan.</b> For each changed section, {@link WritePlanner} picks the API writer, or the
+ *       section writer (NMS) where whole-section replacement is safe.</li>
+ *   <li><b>Write (main thread, budgeted).</b> NMS sections are written whole, once, with a canary on
+ *       the first one of the session; everything else is written cell by cell through the API.</li>
+ *   <li><b>Block entities (main thread).</b> Item containers and signs/skulls are compared
+ *       semantically and re-applied when they differ.</li>
+ *   <li><b>Rounds.</b> Changed chunks are re-scanned. Success requires a complete clean round over
+ *       every chunk, so it always means an independent verification passed.</li>
  * </ol>
  *
- * <p>All engine state is touched only from the main thread. Chunk-load callbacks and scan results
- * cross threads exclusively through two concurrent queues, tagged with a generation so a cancelled
- * or superseded restore can never be corrupted by a late result.</p>
- *
- * <p>Fail-closed: a chunk that cannot be loaded or scanned after bounded retries, a world that
- * disappears, or blocks that do not converge within {@link Options#maxRounds} fail the restore.
- * Block entity problems are logged and reported in the {@link RestoreResult} but do not fail the
- * restore unless {@link Options#strictBlockEntities} is set.</p>
+ * <p>Engine state is touched only on the main thread. Load and scan results cross threads through
+ * concurrent queues tagged with a generation, so a cancelled restore can never be corrupted by a late
+ * result. Fail-closed: exhausted retries, a vanished world, or non-convergence fail the restore.</p>
  */
 public final class ArenaRestoreEngine implements RestoreHandle {
-
-    /** Tuning that is not part of the live plugin settings. */
-    public record Options(int maxChunksInFlight, int maxScansInFlight, int maxRounds,
-                          int maxChunkRetries, boolean fullFinalVerify, boolean strictBlockEntities,
-                          int workerThreads) {
-        public static Options defaults() {
-            int cores = Runtime.getRuntime().availableProcessors();
-            return new Options(8, 12, 5, 3, true, false, Math.max(1, Math.min(3, cores - 1)));
-        }
-    }
 
     private enum Phase { IDLE, RUNNING, SUCCEEDED, FAILED, REJECTED, CANCELLED }
 
     private enum JobPhase { QUEUED, LOADING, LOADED, SCANNING, WRITING, BLOCK_ENTITIES, DONE, RETRY_WAIT }
+
+    /** One NMS-written cell counts as 1/16 of an API-written cell against the per-tick block cap. */
+    private static final int NMS_CELL_WEIGHT_DIVISOR = 16;
+
+    private static final byte NO_WRITE = 0;
+    private static final byte API = 1;
+    private static final byte NMS = 2;
 
     private record TicketKey(UUID worldId, int x, int z) {
     }
@@ -88,6 +80,9 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         final ChunkCells cells;
         final ChunkDiff.Layout layout;
         final List<BlockEntityRecord> blockEntities;
+        final byte[] routes;
+        final boolean[] nmsDone;
+        BitSet oldSpecial = new BitSet();
         JobPhase phase = JobPhase.QUEUED;
         JobPhase retryTo;
         long retryAtTick;
@@ -100,12 +95,15 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         int blockEntityCursor;
         boolean blocksChanged;
         boolean blockEntitiesChanged;
+        boolean nmsTouched;
 
-        Job(ArenaSnapshot snapshot, ChunkPos pos) {
+        Job(ArenaSnapshot snapshot, ChunkPos pos, int sectionCount) {
             this.pos = pos;
             this.cells = snapshot.chunkCellsView(pos);
             this.layout = ChunkDiff.Layout.of(snapshot, pos);
             this.blockEntities = snapshot.blockEntitiesIn(pos);
+            this.routes = new byte[sectionCount];
+            this.nmsDone = new boolean[sectionCount];
         }
     }
 
@@ -117,11 +115,12 @@ public final class ArenaRestoreEngine implements RestoreHandle {
 
     private final Plugin plugin;
     private final Logger logger;
-    private final Supplier<PluginSettings> settings;
+    private final Supplier<ArenaConfig> config;
     private final BlockEntityRegistry blockEntities;
     private final ArenaIntegrity integrity;
-    private final Options options;
-
+    private final SectionWriter nms;
+    private final Runnable onVerified;
+    private final RestoreCanary canary = new RestoreCanary();
     private final ConcurrentLinkedQueue<Loaded> loadedEvents = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Scanned> scannedEvents = new ConcurrentLinkedQueue<>();
     private final TicketLedger<TicketKey> tickets;
@@ -132,11 +131,14 @@ public final class ArenaRestoreEngine implements RestoreHandle {
     private RestoreResult lastResult;
 
     // Per-restore state (main thread only).
+    private ArenaConfig cfg;
     private String mapId;
     private World world;
     private ArenaSnapshot snapshot;
     private PaletteBlockData palette;
+    private boolean[] poi;
     private int worldMinY;
+    private int sectionCount;
     private List<Job> jobs = List.of();
     private final ArrayDeque<Job> loadQueue = new ArrayDeque<>();
     private final ArrayDeque<Job> scanQueue = new ArrayDeque<>();
@@ -146,13 +148,13 @@ public final class ArenaRestoreEngine implements RestoreHandle {
     private int loading;
     private int scanning;
     private int round;
-    private boolean roundFull;
     private int scopeSize;
     private int doneInRound;
     private long tick;
     private long startNanos;
     private long mainNanos;
     private long blocksWritten;
+    private long nmsSections;
     private int blockEntitiesRestored;
     private int blockEntityIssues;
     private long cellsCompared;
@@ -160,18 +162,21 @@ public final class ArenaRestoreEngine implements RestoreHandle {
     private int loadRetries;
     private int scanRetries;
 
-    public ArenaRestoreEngine(Plugin plugin, Supplier<PluginSettings> settings) {
-        this(plugin, settings, BlockEntityRegistry.withDefaults(), null, Options.defaults());
+    public ArenaRestoreEngine(Plugin plugin, Supplier<ArenaConfig> config, BlockEntityRegistry blockEntities,
+                              ArenaIntegrity integrity, SectionWriter nms) {
+        this(plugin, config, blockEntities, integrity, nms, null);
     }
 
-    public ArenaRestoreEngine(Plugin plugin, Supplier<PluginSettings> settings,
-                              BlockEntityRegistry blockEntities, ArenaIntegrity integrity, Options options) {
+    /** @param onVerified run on the main thread after a restore succeeds (for example: refresh protection) */
+    public ArenaRestoreEngine(Plugin plugin, Supplier<ArenaConfig> config, BlockEntityRegistry blockEntities,
+                              ArenaIntegrity integrity, SectionWriter nms, Runnable onVerified) {
+        this.onVerified = onVerified;
         this.plugin = plugin;
         this.logger = plugin.getLogger();
-        this.settings = settings;
+        this.config = config;
         this.blockEntities = blockEntities;
         this.integrity = integrity;
-        this.options = options;
+        this.nms = nms;
         this.tickets = new TicketLedger<>(this::addTicket, this::removeTicket);
     }
 
@@ -186,10 +191,11 @@ public final class ArenaRestoreEngine implements RestoreHandle {
 
         World world = region == null ? null : region.world();
         if (world == null) return reject("arena world is not loaded");
-        ArenaSnapshotValidator.WorldInfo info = new ArenaSnapshotValidator.WorldInfo(
-                world.getUID(), world.getName(), world.getMinHeight(), world.getMaxHeight());
         ArenaSnapshotValidator.ValidationResult validation = ArenaSnapshotValidator.validate(
-                mapId, snapshot, region, info, state -> {
+                mapId, snapshot, region.min(), region.max(),
+                new ArenaSnapshotValidator.WorldInfo(world.getUID(), world.getName(),
+                        world.getMinHeight(), world.getMaxHeight()),
+                state -> {
                     try {
                         Bukkit.createBlockData(state);
                         return true;
@@ -205,17 +211,19 @@ public final class ArenaRestoreEngine implements RestoreHandle {
             return reject("palette could not be parsed: " + e.getMessage());
         }
 
-        this.mapId = mapId;
+        this.cfg = config.get();
         this.world = world;
         this.snapshot = snapshot;
         this.worldMinY = world.getMinHeight();
+        this.sectionCount = (world.getMaxHeight() - worldMinY + 15) >> 4;
+        this.poi = WritePlanner.poiIndex(snapshot);
         List<Job> created = new ArrayList<>(snapshot.chunkPositions().size());
-        for (ChunkPos pos : snapshot.chunkPositions()) created.add(new Job(snapshot, pos));
+        for (ChunkPos pos : snapshot.chunkPositions()) created.add(new Job(snapshot, pos, sectionCount));
         this.jobs = created;
         this.startNanos = System.nanoTime();
         this.phase = Phase.RUNNING;
         if (integrity != null) integrity.mark(mapId, ArenaIntegrity.State.RESTORING);
-        startRound(jobs, true);
+        startRound(jobs);
         return true;
     }
 
@@ -273,6 +281,16 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         return lastResult;
     }
 
+    /** Name of the section writer in use, for status output. */
+    public String writerName() {
+        return nms != null && nms.enabled() ? nms.name() : "API";
+    }
+
+    /** True once the NMS writer's first-section canary has passed in this session. */
+    public boolean canaryPassed() {
+        return !canary.pending() && !canary.failed();
+    }
+
     /** Stops the worker pool. Call from the plugin's {@code onDisable}. */
     public void shutdown() {
         cancel();
@@ -290,9 +308,8 @@ public final class ArenaRestoreEngine implements RestoreHandle {
             finish(Phase.FAILED, "arena world was unloaded during the restore");
             return;
         }
-        Policy policy = Policy.from(settings.get());
-        WorkBudget budget = new WorkBudget(policy.msPerTick(), policy.blocksPerTick(),
-                policy.chunksPerTick(), null);
+        Policy policy = Policy.from(cfg);
+        WorkBudget budget = new WorkBudget(policy.msPerTick(), policy.blocksPerTick(), policy.chunksPerTick(), null);
         budget.beginTick();
 
         drainRetries();
@@ -353,6 +370,8 @@ public final class ArenaRestoreEngine implements RestoreHandle {
                 job.writeCount = result.count();
                 job.writeCursor = 0;
                 job.blocksChanged = true;
+                job.oldSpecial = result.specialSections();
+                planSections(job);
                 job.phase = JobPhase.WRITING;
                 writeQueue.add(job);
             } else {
@@ -361,8 +380,40 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         }
     }
 
+    /** Decides, per changed section, which writer touches it. Main thread, once per scan result. */
+    private void planSections(Job job) {
+        int[] changed = new int[sectionCount];
+        for (int i = 0; i < job.writeCount; i++) {
+            changed[(job.layout.y(job.writes[i]) - worldMinY) >> 4]++;
+        }
+        BlockPosition min = new BlockPosition(snapshot.minX(), snapshot.minY(), snapshot.minZ());
+        BlockPosition max = new BlockPosition(snapshot.maxX(), snapshot.maxY(), snapshot.maxZ());
+        Arrays.fill(job.routes, NO_WRITE);
+        Arrays.fill(job.nmsDone, false);
+        // The snapshot says what the section SHOULD hold; the live world may hold more. A tile entity
+        // the players added (a chest, a sign) must not be orphaned by a whole-section swap, so any
+        // section with a live block entity, or a special block at a mismatching cell, stays on the API.
+        BitSet occupied = null; // computed on first need: most chunks never have a fast-path candidate
+        for (int section = 0; section < sectionCount; section++) {
+            if (changed[section] == 0) continue;
+            WritePlanner.SectionFacts facts = WritePlanner.facts(snapshot, job.pos, section, worldMinY, min, max, poi);
+            Route route = WritePlanner.route(changed[section], facts, cfg.nmsSectionThreshold());
+            if (route == Route.NMS && nms != null && nms.enabled() && !job.oldSpecial.get(section)) {
+                if (occupied == null) {
+                    occupied = new BitSet();
+                    for (BlockState live : job.chunk.getTileEntities(false)) {
+                        occupied.set((live.getY() - worldMinY) >> 4);
+                    }
+                }
+                job.routes[section] = occupied.get(section) ? API : NMS;
+            } else {
+                job.routes[section] = API;
+            }
+        }
+    }
+
     private void startLoads(WorkBudget budget) {
-        while (loading < options.maxChunksInFlight() && !loadQueue.isEmpty() && budget.canStartChunk()) {
+        while (loading < cfg.chunksInFlight() && !loadQueue.isEmpty() && budget.canStartChunk()) {
             Job job = loadQueue.poll();
             try {
                 if (!job.leased) {
@@ -383,7 +434,7 @@ public final class ArenaRestoreEngine implements RestoreHandle {
     }
 
     private void startScans(WorkBudget budget) {
-        while (scanning < options.maxScansInFlight() && !scanQueue.isEmpty() && budget.canStartChunk()) {
+        while (scanning < cfg.scansInFlight() && !scanQueue.isEmpty() && budget.canStartChunk()) {
             Job job = scanQueue.poll();
             ChunkSnapshot copy;
             try {
@@ -408,8 +459,7 @@ public final class ArenaRestoreEngine implements RestoreHandle {
             budget.recordChunk();
             executor().execute(() -> {
                 try {
-                    scannedEvents.add(new Scanned(gen, job,
-                            ChunkDiff.scan(target, job.pos, minY, comparer), null));
+                    scannedEvents.add(new Scanned(gen, job, ChunkDiff.scan(target, job.pos, minY, comparer), null));
                 } catch (Throwable t) {
                     scannedEvents.add(new Scanned(gen, job, null, t));
                 }
@@ -420,22 +470,82 @@ public final class ArenaRestoreEngine implements RestoreHandle {
     private void applyWrites(WorkBudget budget) {
         while (!writeQueue.isEmpty() && budget.canContinue()) {
             Job job = writeQueue.peek();
-            while (job.writeCursor < job.writeCount && budget.canWriteBlock()) {
-                int offset = job.writes[job.writeCursor++];
-                int y = job.layout.y(offset);
-                job.chunk.getBlock(job.layout.x(offset) & 15, y, job.layout.z(offset) & 15)
-                        .setBlockData(palette.data[job.cells.get(offset)], false);
+            while (job.writeCursor < job.writeCount) {
+                int offset = job.writes[job.writeCursor];
+                int section = (job.layout.y(offset) - worldMinY) >> 4;
+                if (job.routes[section] == NMS) {
+                    if (!job.nmsDone[section]) {
+                        if (!budget.canWriteBlock()) return;
+                        int written = writeNmsSection(job, section);
+                        if (written < 0) {
+                            job.routes[section] = API; // refused: the API writer handles this section
+                            continue;
+                        }
+                        job.nmsDone[section] = true;
+                        job.nmsTouched = true;
+                        nmsSections++;
+                        // A whole-section cell is far cheaper than an API write (no physics, no packets),
+                        // so it is charged a fraction of the per-tick block cap. The millisecond guard
+                        // still bounds real main-thread time. Calibrate NMS_CELL_WEIGHT_DIVISOR from the
+                        // Phase 0 benchmark; charging full price would cap this path at one section a tick.
+                        budget.recordBlocks(Math.max(1, written / NMS_CELL_WEIGHT_DIVISOR));
+                        blocksWritten += written;
+                    }
+                    job.writeCursor++; // every cell of this section is now correct
+                    continue;
+                }
+                if (!budget.canWriteBlock()) return;
+                Block block = job.chunk.getBlock(job.layout.x(offset) & 15, job.layout.y(offset),
+                        job.layout.z(offset) & 15);
+                block.setBlockData(palette.data[job.cells.get(offset)], false);
                 budget.recordBlock();
                 blocksWritten++;
+                job.writeCursor++;
             }
-            if (job.writeCursor < job.writeCount) return; // budget spent; resume next tick
             writeQueue.poll();
             job.writes = null;
             afterBlocks(job);
         }
     }
 
+    /** Whole-section NMS write plus the session canary. Returns cells written, or -1 to refuse. */
+    private int writeNmsSection(Job job, int section) {
+        if (nms == null || !nms.enabled()) return -1;
+        int layer = job.layout.spanX() * job.layout.spanZ();
+        if (layer != 256) return -1; // the NMS contract needs a full 16x16 footprint
+        int sectionLo = worldMinY + (section << 4);
+        int cellBase = (sectionLo - snapshot.minY()) * layer;
+        int written;
+        try {
+            written = nms.writeSection(job.chunk, section, cellBase, layer, job.cells, palette);
+        } catch (RuntimeException | LinkageError e) {
+            nms.disable("section write failed: " + e);
+            logger.log(Level.WARNING, "NMS section writer failed; falling back to the API writer", e);
+            return -1;
+        }
+        if (written < 0) return -1;
+        if (canary.pending()) {
+            if (!canary.verify(job.chunk, section, worldMinY, cellBase, layer, job.cells, palette)) {
+                nms.disable("canary mismatch at chunk " + job.pos + " section " + section);
+                logger.severe("NMS canary failed at chunk " + job.pos + " section " + section
+                        + "; the NMS writer is disabled for this session and the rounds will repair the section.");
+                job.blocksChanged = true;
+            }
+        }
+        return written;
+    }
+
     private void afterBlocks(Job job) {
+        if (job.nmsTouched) {
+            try {
+                nms.finishChunk(job.chunk);
+            } catch (RuntimeException | LinkageError e) {
+                nms.disable("finishChunk failed: " + e);
+                logger.log(Level.WARNING, "NMS finishChunk failed; the NMS writer is disabled", e);
+                job.blocksChanged = true;
+            }
+            job.nmsTouched = false;
+        }
         if (job.blockEntities.isEmpty()) {
             complete(job);
         } else {
@@ -452,8 +562,7 @@ public final class ArenaRestoreEngine implements RestoreHandle {
             while (job.blockEntityCursor < records.size() && budget.canContinue()) {
                 BlockEntityRecord record = records.get(job.blockEntityCursor++);
                 try {
-                    Block block = job.chunk.getBlock(record.x() & 15, record.y(), record.z() & 15);
-                    BlockState live = block.getState();
+                    BlockState live = job.chunk.getBlock(record.x() & 15, record.y(), record.z() & 15).getState();
                     if (!blockEntities.matches(live, record.data())) {
                         job.blockEntitiesChanged = true;
                         if (blockEntities.apply(live, record.data()) && live.update(true, false)) {
@@ -483,14 +592,14 @@ public final class ArenaRestoreEngine implements RestoreHandle {
 
     // ------------------------------------------------------------------ rounds
 
-    private void startRound(List<Job> scope, boolean full) {
+    private void startRound(List<Job> scope) {
         round++;
-        roundFull = full;
         scopeSize = scope.size();
         doneInRound = 0;
         for (Job job : scope) {
             job.blocksChanged = false;
             job.blockEntitiesChanged = false;
+            job.nmsTouched = false;
             if (job.chunk != null) {
                 job.phase = JobPhase.LOADED;
                 scanQueue.add(job);
@@ -513,15 +622,15 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         }
 
         if (redo.isEmpty()) {
-            if (roundFull || !options.fullFinalVerify()) {
+            if (scopeSize == jobs.size() || !cfg.fullFinalVerify()) {
                 finish(Phase.SUCCEEDED, null);
             } else {
-                startRound(jobs, true); // independent, write-free confirmation over every chunk
+                startRound(jobs); // independent, write-free confirmation over every chunk
             }
             return;
         }
-        if (round >= options.maxRounds()) {
-            if (!blocksDirty && !options.strictBlockEntities()) {
+        if (round >= cfg.maxRounds()) {
+            if (!blocksDirty && !cfg.strictBlockEntities()) {
                 logger.warning("Arena '" + mapId + "' restored, but " + redo.size()
                         + " chunk(s) still report block entity differences; see earlier warnings.");
                 finish(Phase.SUCCEEDED, null);
@@ -531,14 +640,14 @@ public final class ArenaRestoreEngine implements RestoreHandle {
             }
             return;
         }
-        startRound(redo, false);
+        startRound(redo);
     }
 
     private void retry(Job job, JobPhase retryTo, String what, Throwable error) {
         job.failures++;
         if (retryTo == JobPhase.QUEUED) loadRetries++;
         else scanRetries++;
-        if (job.failures > options.maxChunkRetries()) {
+        if (job.failures > cfg.maxChunkRetries()) {
             finish(Phase.FAILED, what + " failed " + job.failures + " times for chunk " + job.pos
                     + (error == null ? "" : ": " + error));
             return;
@@ -604,6 +713,13 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         }
         if (terminal == Phase.FAILED) logger.severe("Arena restore for map '" + mapId + "' " + lastResult);
         else logger.info("Arena restore for map '" + mapId + "' " + lastResult);
+        if (terminal == Phase.SUCCEEDED && onVerified != null) {
+            try {
+                onVerified.run();
+            } catch (RuntimeException e) {
+                logger.log(Level.WARNING, "Arena restore completion hook failed", e);
+            }
+        }
         jobs = List.of();
         snapshot = null;
         palette = null;
@@ -613,7 +729,7 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         long wall = startNanos == 0 ? 0 : System.nanoTime() - startNanos;
         return new RestoreResult(outcome, reason, jobs.size(), round, blocksWritten,
                 blockEntitiesRestored, blockEntityIssues, cellsCompared, cellsSkipped,
-                loadRetries, scanRetries, mainNanos, wall);
+                loadRetries, scanRetries, mainNanos, wall, (int) nmsSections);
     }
 
     private void resetCounters() {
@@ -625,6 +741,7 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         startNanos = 0;
         mainNanos = 0;
         blocksWritten = 0;
+        nmsSections = 0;
         blockEntitiesRestored = 0;
         blockEntityIssues = 0;
         cellsCompared = 0;
@@ -636,7 +753,7 @@ public final class ArenaRestoreEngine implements RestoreHandle {
 
     private ExecutorService executor() {
         if (executor == null) {
-            int threads = Math.max(1, options.workerThreads());
+            int threads = Math.max(1, cfg.workerThreads());
             ThreadPoolExecutor pool = new ThreadPoolExecutor(threads, threads, 30L, TimeUnit.SECONDS,
                     new LinkedBlockingQueue<>(), runnable -> {
                         Thread thread = new Thread(runnable, "arena-restore-worker");

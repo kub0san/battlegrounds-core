@@ -8,7 +8,7 @@ package com.hizeric.battlegrounds.arena.restore;
 public record RestoreResult(Outcome outcome, String reason, int chunks, int rounds,
                             long blocksWritten, int blockEntitiesRestored, int blockEntityIssues,
                             long cellsCompared, long cellsSkipped, int loadRetries, int scanRetries,
-                            long mainThreadNanos, long wallNanos) {
+                            long mainThreadNanos, long wallNanos, int nmsSections) {
 
     public enum Outcome { SUCCESS, FAILED, CANCELLED, REJECTED }
 
@@ -28,7 +28,7 @@ public record RestoreResult(Outcome outcome, String reason, int chunks, int roun
     public String toString() {
         return outcome + (reason == null ? "" : " (" + reason + ")") + ": " + chunks + " chunks, "
                 + rounds + " round(s), " + blocksWritten + " blocks written, " + blockEntitiesRestored
-                + " block entities restored, " + cellsCompared + " cells read + " + cellsSkipped
+                + " block entities restored, " + nmsSections + " section(s) via NMS, " + cellsCompared + " cells read + " + cellsSkipped
                 + " skipped, main thread " + String.format("%.1f", mainThreadMillis()) + " ms of "
                 + String.format("%.1f", wallMillis()) + " ms wall";
     }

@@ -1,7 +1,7 @@
 package com.hizeric.battlegrounds.arena;
 
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
-import com.hizeric.battlegrounds.config.PluginSettings;
+
 import com.hizeric.battlegrounds.util.BlockKey;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -40,8 +40,8 @@ import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
-import org.bukkit.event.hanging.HangingBreakByEntityEvent;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.event.hanging.HangingBreakByEntityEvent;
 import org.bukkit.event.hanging.HangingBreakEvent;
 import org.bukkit.event.player.PlayerArmorStandManipulateEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
@@ -93,7 +93,7 @@ public final class ArenaProtection implements Listener {
         boolean isCapturedAt(int x, int y, int z);
     }
 
-    private final Supplier<PluginSettings> settings;
+    private final Supplier<ArenaConfig> settings;
     private final Supplier<ArenaRegion> activeRegion;
     private final Plugin plugin; // may be null in tests using the 2-arg constructor
     /** Captured coordinates currently holding a player block. Never persisted; cleared on restore. */
@@ -105,11 +105,11 @@ public final class ArenaProtection implements Listener {
     private ArenaIntegrity integrity;
     private Supplier<String> activeMapId = () -> null;
 
-    public ArenaProtection(Supplier<PluginSettings> settings, Supplier<ArenaRegion> activeRegion) {
+    public ArenaProtection(Supplier<ArenaConfig> settings, Supplier<ArenaRegion> activeRegion) {
         this(settings, activeRegion, null);
     }
 
-    public ArenaProtection(Supplier<PluginSettings> settings, Supplier<ArenaRegion> activeRegion,
+    public ArenaProtection(Supplier<ArenaConfig> settings, Supplier<ArenaRegion> activeRegion,
                            Plugin plugin) {
         this.settings = settings;
         this.activeRegion = activeRegion;
@@ -183,7 +183,7 @@ public final class ArenaProtection implements Listener {
     // ------------------------------------------------------------------ decisions
 
     private boolean protectionEnabled() {
-        PluginSettings current = settings.get();
+        ArenaConfig current = settings.get();
         return current != null && current.protectionEnabled();
     }
 
@@ -261,8 +261,8 @@ public final class ArenaProtection implements Listener {
         if (protectionEnabled() && isProtectedBlock(region(), event.getBlock())) event.setCancelled(true);
     }
 
-    // Environmental drift on captured structure (the rewrite only kept these in the restore
-    // freeze; normal mode must cancel them too, as the old protection did).
+    // Environmental drift on captured structure in normal mode: growth, spread, fading,
+    // ignition, fluid changes and dispensing must not alter the captured arena mid-round.
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onGrow(BlockGrowEvent event) {
@@ -447,9 +447,9 @@ public final class ArenaProtection implements Listener {
         if (isProtectedFurniture(event.getRightClicked()) && !bypass(event.getPlayer())) event.setCancelled(true);
     }
 
-    // Sign text and container contents are block-entity state: the rewrite dropped these two
-    // handlers from the old protection, which would let sign edits and hoppers drain captured
-    // state mid-round. Restored here, covering both normal protection and the restore freeze.
+    // Sign text and container contents are block-entity state; editing a captured sign or
+    // pumping items with hoppers would survive regeneration. Cancel in normal mode (admins
+    // bypass) and always during a restore.
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onSignChange(SignChangeEvent event) {

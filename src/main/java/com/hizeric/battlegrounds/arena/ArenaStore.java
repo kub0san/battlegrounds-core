@@ -231,8 +231,7 @@ public final class ArenaStore {
 
     /**
      * Applies the change in memory, persists it, and reverts to the previous state when the save
-     * fails, so memory and disk never disagree. (The rewrite dropped this and left changes
-     * memory-only; restored.)
+     * fails, so memory and disk never disagree.
      */
     private boolean persistOrRevert(String mapId, ArenaRegion region, Location spawn) {
         ArenaMap previous = maps.map(mapId);

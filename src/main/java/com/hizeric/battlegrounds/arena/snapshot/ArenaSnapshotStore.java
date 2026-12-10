@@ -5,7 +5,8 @@ import com.hizeric.battlegrounds.arena.ArenaRegion;
 import com.hizeric.battlegrounds.arena.restore.blockentity.BlockEntityRegistry;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.BlockEntityRecord;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkPos;
-import com.hizeric.battlegrounds.util.MapIds;
+import com.hizeric.battlegrounds.arena.ArenaMapIds;
+
 import org.bukkit.Chunk;
 import org.bukkit.ChunkSnapshot;
 import org.bukkit.Material;
@@ -49,7 +50,7 @@ import java.util.logging.Logger;
  */
 public final class ArenaSnapshotStore {
 
-    public static final String DEFAULT_MAP_ID = MapIds.DEFAULT_MAP_ID;
+    public static final String DEFAULT_MAP_ID = ArenaMapIds.DEFAULT_MAP_ID;
     /** Refuse a snapshot larger than this before any byte is read into memory. */
     public static final long MAX_SNAPSHOT_BYTES = 64L * 1024L * 1024L;
     /** Reject a capture selection larger than this before loading any chunk. */
@@ -83,8 +84,8 @@ public final class ArenaSnapshotStore {
     }
 
     public Path snapshotPath(String mapId) {
-        String normalized = MapIds.normalize(mapId);
-        if (!MapIds.isValid(normalized)) {
+        String normalized = ArenaMapIds.normalize(mapId);
+        if (!ArenaMapIds.isValid(normalized)) {
             throw new IllegalArgumentException("unsafe arena map id: " + mapId);
         }
         return arenaRoot.resolve(normalized).resolve(FILE_NAME);
@@ -175,6 +176,14 @@ public final class ArenaSnapshotStore {
      * copies and empty sections are not read at all, which is the bulk of a typical arena.
      */
     public ArenaSnapshot capture(String mapId, ArenaRegion region) throws IOException {
+        ArenaSnapshot snapshot = snapshotRegion(mapId, region);
+        save(mapId, snapshot);
+        if (integrity != null) integrity.markClean(mapId);
+        return snapshot;
+    }
+
+    /** Reads the region from the world into memory without saving anything. */
+    public ArenaSnapshot snapshotRegion(String mapId, ArenaRegion region) throws IOException {
         World world = region == null ? null : region.world();
         if (world == null) {
             throw new IOException("arena world is not loaded; cannot capture map " + mapId);
@@ -245,12 +254,60 @@ public final class ArenaSnapshotStore {
         ArenaSnapshot snapshot = ArenaSnapshot.adopt(mapId, world.getUID().toString(),
                 minX, minY, minZ, maxX, maxY, maxZ,
                 System.currentTimeMillis(), states, chunks, entities);
-        save(mapId, snapshot);
-        if (integrity != null) integrity.markClean(mapId);
         logger.info("Captured arena snapshot for map '" + mapId + "' in "
                 + ((System.nanoTime() - started) / 1_000_000L) + " ms ("
                 + entities.size() + " block entities).");
         return snapshot;
+    }
+
+    /** Path of the staged (not yet promoted) snapshot for a map. */
+    public Path stagedPath(String mapId) {
+        return snapshotPath(mapId).resolveSibling(FILE_NAME + ".staged");
+    }
+
+    /** Writes a candidate snapshot next to the baseline. The baseline is not touched. */
+    public void stage(String mapId, ArenaSnapshot candidate) throws IOException {
+        Path target = stagedPath(mapId);
+        Files.createDirectories(target.getParent());
+        byte[] bytes = ArenaSnapshotCodec.encode(candidate);
+        if (bytes.length > MAX_SNAPSHOT_BYTES) {
+            throw new IOException("staged arena snapshot is too large (" + bytes.length + " bytes)");
+        }
+        Path temp = target.resolveSibling(FILE_NAME + ".staged." + System.nanoTime() + ".tmp");
+        try {
+            try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                ByteBuffer buffer = ByteBuffer.wrap(bytes);
+                while (buffer.hasRemaining()) channel.write(buffer);
+                channel.force(true);
+            }
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            syncDirectory(target.getParent());
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    /** The staged candidate, or null when nothing is staged. */
+    public ArenaSnapshot loadStaged(String mapId) throws IOException {
+        Path file = stagedPath(mapId);
+        if (!Files.isRegularFile(file)) return null;
+        return ArenaSnapshotCodec.decode(Files.readAllBytes(file));
+    }
+
+    /** Makes the staged candidate the baseline (with backup rotation), then removes the stage. */
+    public void promoteStaged(String mapId) throws IOException {
+        ArenaSnapshot candidate = loadStaged(mapId);
+        if (candidate == null) throw new IOException("nothing is staged for map '" + mapId + "'");
+        save(mapId, candidate);
+        Files.deleteIfExists(stagedPath(mapId));
+    }
+
+    public void discardStaged(String mapId) throws IOException {
+        Files.deleteIfExists(stagedPath(mapId));
     }
 
     private void collectBlockEntities(Chunk chunk, ArenaRegion region, List<BlockEntityRecord> out) {

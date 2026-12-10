@@ -64,6 +64,11 @@ public final class ArenaSnapshot {
         public int get(int index) {
             return values[index] & 0xFFFF;
         }
+
+        /** Copies {@code length} cells starting at {@code from} into {@code destination}. */
+        public void copyTo(int from, short[] destination, int length) {
+            System.arraycopy(values, from, destination, 0, length);
+        }
     }
 
     private final String mapId;

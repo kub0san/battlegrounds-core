@@ -8,6 +8,15 @@ arena:
     ms-per-tick: 5
     blocks-per-tick: 256
     chunks-per-tick: 4
+    # Extended arena-engine tuning (added by the arena2 integration; all clamped).
+    # chunks-in-flight: 8
+    # scans-in-flight: 12
+    # worker-threads: 2
+    # max-rounds: 5
+    # max-chunk-retries: 3
+    # nms-section-threshold: 512
+    # full-final-verify: true
+    # strict-block-entities: false
 hub:
   world: world
   x: 0.5

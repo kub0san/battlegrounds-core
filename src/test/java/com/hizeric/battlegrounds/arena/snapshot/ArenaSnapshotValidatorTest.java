@@ -98,6 +98,7 @@ class ArenaSnapshotValidatorTest {
     private static ArenaSnapshotValidator.ValidationResult validate(
             String mapId, ArenaSnapshot snapshot, ArenaRegion region, WorldInfo world,
             Function<String, Boolean> paletteParses) {
-        return ArenaSnapshotValidator.validate(mapId, snapshot, region, world, paletteParses);
+        return ArenaSnapshotValidator.validate(mapId, snapshot, region.min(), region.max(), world,
+                paletteParses == null ? null : state -> Boolean.TRUE.equals(paletteParses.apply(state)));
     }
 }

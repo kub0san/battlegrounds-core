@@ -28,7 +28,7 @@ class BgCommandTest {
     void setUp() {
         harness = new RoundTestHarness(tempDir);
         command = new BgCommand(harness.plugin, harness.service, harness.store,
-                harness.snapshots, harness.settings, harness.protection, harness.status,
+                harness.snapshots, harness.settings, harness.protection, harness.status, null,
                 new com.hizeric.battlegrounds.gui.GuiService(harness.plugin, harness.service,
                         harness.credits, harness.loadouts, harness.market));
         harness.server.getPluginManager().registerEvents(command, harness.plugin);

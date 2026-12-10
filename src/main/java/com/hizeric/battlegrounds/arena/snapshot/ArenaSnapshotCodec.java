@@ -25,7 +25,7 @@ import java.util.zip.CRC32C;
  * body = BGCARENA1 | version | mapId | worldId | min/max (6 ints) | capturedAt
  *        palette count + UTF state strings
  *        chunk count + per chunk: x, z, cellCount, runCount, (varint index, varint length)*
- *        [v2+] block entity count + per entity: x, y, z, byteLength, bytes
+ *        [v2+] block entity count + per entity: x, y, z, byteLength, bytes (v3 payloads are segmented)
  * file = body | int crc32c(body)
  * </pre>
  *
@@ -36,7 +36,9 @@ import java.util.zip.CRC32C;
 public final class ArenaSnapshotCodec {
 
     public static final String MAGIC = "BGCARENA1";
-    public static final int FORMAT_VERSION = 2;
+    // v3: block-entity payloads are segmented (one segment per handler). v1/v2 still decode;
+    // v2 payloads (single-handler envelope) are read by the registry's legacy path.
+    public static final int FORMAT_VERSION = 3;
 
     private static final int MAX_CHUNKS = 1_000_000;
     private static final int MAX_BLOCK_ENTITIES = 200_000;

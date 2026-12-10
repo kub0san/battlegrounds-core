@@ -1,6 +1,6 @@
 package com.hizeric.battlegrounds.arena.restore;
 
-import com.hizeric.battlegrounds.config.PluginSettings;
+import com.hizeric.battlegrounds.arena.ArenaConfig;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -11,22 +11,16 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
-/**
- * Pure budget and ticket seams for the restore engine. Nothing here touches Bukkit.
- */
-public final class ArenaChunkWork {
+/** Pure budget and ticket seams for the restore engine. Nothing here touches Bukkit. */
+public final class ChunkWork {
 
-    private ArenaChunkWork() {
+    private ChunkWork() {
     }
 
-    /** Snapshot of the live restore tuning, derived once per restore step. */
+    /** Live tuning, derived once per restore step from {@link ArenaConfig}. */
     public record Policy(int msPerTick, int blocksPerTick, int chunksPerTick) {
-        public static Policy from(PluginSettings config) {
-            PluginSettings live = config == null ? PluginSettings.defaults() : config;
-            return new Policy(
-                    Math.max(1, live.restoreMsPerTick()),
-                    Math.max(1, live.restoreBlocksPerTick()),
-                    Math.max(1, live.restoreChunksPerTick()));
+        public static Policy from(ArenaConfig config) {
+            return new Policy(config.msPerTick(), config.blocksPerTick(), config.chunksPerTick());
         }
     }
 
@@ -65,6 +59,11 @@ public final class ArenaChunkWork {
             blocks++;
         }
 
+        /** Charges a bulk operation (a whole section) against the block cap. */
+        public void recordBlocks(int count) {
+            blocks += Math.max(0, count);
+        }
+
         public boolean canStartChunk() {
             return chunks < chunkCap && canContinue();
         }
@@ -82,10 +81,9 @@ public final class ArenaChunkWork {
         }
     }
 
-    /** A ticket ledger that acquires and releases keyed tickets, one lease per acquire. */
+    /** Keyed, reference-counted tickets. Each acquire returns a lease that releases exactly its share. */
     public static final class TicketLedger<K> {
 
-        /** A ticket lease: closing it releases exactly the ticket(s) it acquired. */
         public interface Lease {
             void close();
         }
@@ -100,7 +98,6 @@ public final class ArenaChunkWork {
             this.release = release;
         }
 
-        /** Acquires one ticket for {@code key}; the returned lease closes only this acquisition. */
         public Lease acquire(K key) {
             if (key == null) throw new NullPointerException("key");
             int count = refCounts.getOrDefault(key, 0);
@@ -115,12 +112,7 @@ public final class ArenaChunkWork {
             if (lease != null) lease.close();
         }
 
-        /**
-         * Closes every open lease, attempting each one even after a failure.
-         *
-         * @return keys whose release failed; those leases stay tracked so a retry is possible and
-         * {@link #heldCount()} never claims a failed release succeeded
-         */
+        /** Closes every open lease, attempting each one. Returns keys whose release failed. */
         public List<K> releaseAll() {
             List<K> failed = new ArrayList<>();
             for (TicketLease lease : new ArrayList<>(openLeases)) {
@@ -164,7 +156,7 @@ public final class ArenaChunkWork {
 
             @Override
             public void close() {
-                ArenaChunkWork.TicketLedger.this.close(this);
+                TicketLedger.this.close(this);
             }
         }
     }
