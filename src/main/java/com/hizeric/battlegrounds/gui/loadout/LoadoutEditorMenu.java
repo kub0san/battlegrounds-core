@@ -111,6 +111,13 @@ public final class LoadoutEditorMenu {
                     "<gray>Offhand"), gui.plugin()), 5, ARMOR_ROW);
             pane.addItem(new GuiItem(GuiItems.named(Material.PAPER, "<gray>Consumables",
                     consumableLore(snapshot)), gui.plugin()), 4, FOOTER_ROW);
+            if (purchased.ownedDurables().isEmpty()) {
+                pane.addItem(new GuiItem(GuiItems.named(Material.BOOK,
+                        "<gray>No purchased gear to arrange yet",
+                        List.of("<dark_gray>Base kit is always applied",
+                                "<dark_gray>This editor arranges purchased gear.",
+                                "<dark_gray>Earn credits with kills to buy more.")), gui.plugin()), 0, FOOTER_ROW);
+            }
 
             pane.addItem(new GuiItem(GuiItems.named(Material.LIME_WOOL, "<green>Save Loadout"),
                     event -> onSave(), gui.plugin()), SAVE_X, FOOTER_ROW);

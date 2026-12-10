@@ -7,6 +7,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockbukkit.mockbukkit.entity.PlayerMock;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
 import java.nio.file.Path;
 
@@ -73,6 +74,54 @@ class LoadoutEditorMenuTest {
         }
         assertTrue(hasShield);
         assertFalse(hasBaseSword);
+    }
+
+    @Test
+    void emptyEditorShowsHintAndStaysClean() {
+        resetInventoryFrameworkListenerRegistration();
+        harness.service.join(harness.player);
+
+        assertTrue(harness.gui.openLoadout(harness.player));
+
+        var top = harness.player.getOpenInventory().getTopInventory();
+        var hint = top.getItem(45);
+        assertTrue(hint != null && !hint.getType().isAir());
+        var lore = hint.getItemMeta().lore();
+        assertTrue(lore != null);
+        String loreText = lore.stream()
+                .map(PlainTextComponentSerializer.plainText()::serialize)
+                .reduce("", (a, b) -> a + "\n" + b);
+        assertTrue(loreText.contains("Base kit"));
+        for (int slot = 0; slot < 36; slot++) {
+            var stack = top.getItem(slot);
+            assertTrue(stack == null || stack.getType().isAir());
+        }
+
+        harness.player.closeInventory();
+        harness.server.getScheduler().performTicks(2);
+
+        assertFalse(harness.gui.hasOpenMenu(harness.player));
+    }
+
+    @Test
+    void hintDisappearsWhenGearPurchased() {
+        resetInventoryFrameworkListenerRegistration();
+        harness.service.join(harness.player);
+        harness.credits.award(harness.player.getUniqueId(), 1000);
+        assertTrue(harness.market.purchase(harness.player, "shield")
+                == com.hizeric.battlegrounds.market.MarketService.PurchaseResult.SUCCESS);
+
+        assertTrue(harness.gui.openLoadout(harness.player));
+
+        var top = harness.player.getOpenInventory().getTopInventory();
+        var slot45 = top.getItem(45);
+        assertTrue(slot45 == null || slot45.getType().isAir());
+        boolean hasShield = false;
+        for (int slot = 0; slot < 36; slot++) {
+            var stack = top.getItem(slot);
+            if (stack != null && stack.getType() == org.bukkit.Material.SHIELD) hasShield = true;
+        }
+        assertTrue(hasShield);
     }
 
     @Test
