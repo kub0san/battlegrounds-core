@@ -20,11 +20,9 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -235,9 +233,29 @@ public final class LoadoutEditorMenu {
         if (snapshot == null) return false;
         DiscardConfirmMenu.StagedState current = captureStaged();
         PurchasedEquipment purchased = snapshot.purchased();
-        return !Arrays.equals(current.storage(), purchased.arrangementStorage())
-                || !Arrays.equals(current.armor(), purchased.arrangementArmor())
-                || !Objects.equals(current.offhand(), purchased.arrangementOffhand());
+        return !sameStacks(current.storage(), purchased.arrangementStorage())
+                || !sameStacks(current.armor(), purchased.arrangementArmor())
+                || !sameStack(current.offhand(), purchased.arrangementOffhand());
+    }
+
+    // Raw ItemStack equality splits a plain grant clone from its CraftInventory read-back,
+    // which materialises a default/empty meta (see LoadoutService.signature, bf38679).
+    // Compare amount plus the amount-1 signature instead; the snapshot is never re-baselined.
+    static boolean sameStack(ItemStack a, ItemStack b) {
+        boolean aEmpty = isEmpty(a);
+        boolean bEmpty = isEmpty(b);
+        if (aEmpty || bEmpty) return aEmpty && bEmpty;
+        return a.getAmount() == b.getAmount()
+                && LoadoutService.signature(a).equals(LoadoutService.signature(b));
+    }
+
+    static boolean sameStacks(ItemStack[] a, ItemStack[] b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) {
+            if (!sameStack(a[i], b[i])) return false;
+        }
+        return true;
     }
 
     DiscardConfirmMenu.StagedState captureStaged() {

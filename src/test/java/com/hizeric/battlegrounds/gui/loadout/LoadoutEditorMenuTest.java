@@ -76,6 +76,112 @@ class LoadoutEditorMenuTest {
     }
 
     @Test
+    void cleanCloseDoesNotOpenDiscardConfirm() {
+        var top = openEditorWithShield();
+        int slot = findShieldSlot(top);
+
+        // Simulate the CraftInventory round-trip from a real server: the capture side
+        // materialises a default/empty ItemMeta while the snapshot side holds the plain
+        // grant clone (see LoadoutService.signature, bf38679). Same type/amount, arrangement
+        // unchanged, so the close must be clean.
+        var stack = top.getItem(slot);
+        var roundTripped = stack.clone();
+        roundTripped.setItemMeta(roundTripped.getItemMeta());
+        top.setItem(slot, roundTripped);
+
+        harness.player.closeInventory(); // fires InventoryCloseEvent -> IF onClose
+        harness.server.getScheduler().performTicks(2); // DiscardConfirm opens deferred via runTask
+
+        assertFalse(harness.gui.hasOpenMenu(harness.player));
+        // Real Bukkit shows the player's own inventory here; MockBukkit represents the
+        // closed view with a null top inventory (both lanes). Either means "no menu open".
+        var topAfter = harness.player.getOpenInventory().getTopInventory();
+        assertTrue(topAfter == null || topAfter.equals(harness.player.getInventory()));
+    }
+
+    @Test
+    void sameStackIgnoresMaterialisedEmptyMetaButNotAmountOrMaterial() {
+        var plain = new org.bukkit.inventory.ItemStack(org.bukkit.Material.SHIELD);
+        var roundTripped = plain.clone();
+        roundTripped.setItemMeta(roundTripped.getItemMeta());
+
+        assertTrue(LoadoutEditorMenu.sameStack(plain, roundTripped));
+        assertTrue(LoadoutEditorMenu.sameStack(roundTripped, plain));
+
+        var differentAmount = plain.clone();
+        differentAmount.setAmount(2);
+        assertFalse(LoadoutEditorMenu.sameStack(plain, differentAmount));
+
+        assertFalse(LoadoutEditorMenu.sameStack(plain,
+                new org.bukkit.inventory.ItemStack(org.bukkit.Material.IRON_SWORD)));
+
+        assertTrue(LoadoutEditorMenu.sameStack(null, null));
+        assertTrue(LoadoutEditorMenu.sameStack(null,
+                new org.bukkit.inventory.ItemStack(org.bukkit.Material.AIR)));
+        assertFalse(LoadoutEditorMenu.sameStack(null, plain));
+        assertFalse(LoadoutEditorMenu.sameStack(plain, null));
+    }
+
+    @Test
+    void dirtyCloseStillOpensDiscardConfirm() {
+        var top = openEditorWithShield();
+        int slot = findShieldSlot(top);
+        int emptySlot = -1;
+        for (int i = 0; i < 36; i++) {
+            var candidate = top.getItem(i);
+            if (candidate == null || candidate.getType().isAir()) {
+                emptySlot = i;
+                break;
+            }
+        }
+        assertTrue(emptySlot >= 0 && emptySlot != slot);
+        top.setItem(emptySlot, top.getItem(slot));
+        top.setItem(slot, null);
+
+        harness.player.closeInventory();
+        harness.server.getScheduler().performTicks(2);
+
+        assertTrue(harness.gui.hasOpenMenu(harness.player));
+        var topAfter = harness.player.getOpenInventory().getTopInventory();
+        assertTrue(topAfter != null);
+        assertTrue(topAfter.getSize() == 27);
+        var discard = topAfter.getItem(15); // RED_WOOL Discard at x=6, y=1
+        assertTrue(discard != null && discard.getType() == org.bukkit.Material.RED_WOOL);
+    }
+
+    private org.bukkit.inventory.Inventory openEditorWithShield() {
+        // InventoryFramework registers its GuiListener only once per JVM (static flag in
+        // Gui), on whatever server exists at first construction. MockBukkit recreates the
+        // server per test, so without this reset later tests never get IF close callbacks.
+        resetInventoryFrameworkListenerRegistration();
+        harness.service.join(harness.player);
+        harness.credits.award(harness.player.getUniqueId(), 1000);
+        assertTrue(harness.market.purchase(harness.player, "shield")
+                == com.hizeric.battlegrounds.market.MarketService.PurchaseResult.SUCCESS);
+        assertTrue(harness.gui.openLoadout(harness.player));
+        return harness.player.getOpenInventory().getTopInventory();
+    }
+
+    private static void resetInventoryFrameworkListenerRegistration() {
+        try {
+            var field = com.github.stefvanschie.inventoryframework.gui.type.util.Gui.class
+                    .getDeclaredField("hasRegisteredListeners");
+            field.setAccessible(true);
+            field.setBoolean(null, false);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("could not reset InventoryFramework listener registration", e);
+        }
+    }
+
+    private static int findShieldSlot(org.bukkit.inventory.Inventory top) {
+        for (int i = 0; i < top.getSize(); i++) {
+            var stack = top.getItem(i);
+            if (stack != null && stack.getType() == org.bukkit.Material.SHIELD) return i;
+        }
+        throw new AssertionError("shield not found in editor top inventory");
+    }
+
+    @Test
     void participantOpensMarketInMockBukkit() {
         GuiService gui = harness.gui;
         harness.service.join(harness.player);
