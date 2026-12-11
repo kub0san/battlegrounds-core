@@ -61,6 +61,7 @@ tasks.named<ProcessResources>("processPaper26TestResources") {
 
 tasks.compileJava { options.encoding = "UTF-8" }
 tasks.compileTestJava { options.encoding = "UTF-8" }
+tasks.named<JavaCompile>("compilePaper26TestJava") { options.encoding = "UTF-8" }
 
 tasks.test {
     useJUnitPlatform()
