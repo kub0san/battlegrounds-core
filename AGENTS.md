@@ -17,7 +17,9 @@ Paper plugin, Java 25, base package `com.hizeric.battlegrounds`. Licensed GPL-3.
 - World access on the main thread only. Chunk loads are async; writes are main-thread
   with physics off. Never `Thread.sleep`.
 - Any failed restore leaves the round `LOCKED`; only a verified reconcile reopens it.
-- PacketEvents is the only required plugin dependency (declared in `paper-plugin.yml`);
+- PacketEvents is an optional, unused plugin dependency (declared `required: false` in
+  `paper-plugin.yml`; `join-classpath: true` still loads it first when present, and the
+  code never calls its API, so the plugin runs standalone without it);
   WorldEdit is an optional soft-depend read reflectively at runtime (no compile or
   classpath link, own wand fallback). No FAWE or WorldGuard. InventoryFramework 0.12.2 is the one bundled library: shaded and
   relocated to `com.hizeric.battlegrounds.inventoryframework` via Shadow for the GUIs.

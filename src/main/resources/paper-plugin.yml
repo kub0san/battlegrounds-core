@@ -15,7 +15,7 @@ dependencies:
   server:
     packetevents:
       load: BEFORE
-      required: true
+      required: false
       join-classpath: true
     worldedit:
       load: BEFORE

@@ -30,13 +30,13 @@ A modular Minecraft battleground platform for Paper: rounds, arena management, s
 
 - Java 25
 - Paper 1.21.11 or newer (see [Compatibility](#compatibility))
-- PacketEvents, declared as a required server dependency in `paper-plugin.yml` (`required: true`, `join-classpath: true`)
+- PacketEvents, declared as an optional server dependency in `paper-plugin.yml` (`required: false`, `join-classpath: true`); the plugin does not use its API and runs without it
 - Folia is NOT supported (Paper/Leaf only).
 
 ## Installation
 
 1. Build the plugin jar (see [Building from Source](#building-from-source)) or take a release artifact when one is published, and place it in your server's `plugins/` folder.
-2. Install **PacketEvents** on the server. It is a required dependency as declared in `paper-plugin.yml` (`required: true`, `join-classpath: true`, loaded `BEFORE`), so the plugin expects it to be present.
+2. **PacketEvents is optional.** It is declared in `paper-plugin.yml` as `required: false` (`join-classpath: true`, loaded `BEFORE` when present), and the plugin does not call its API, so it runs standalone without PacketEvents installed.
 3. **WorldEdit is optional** (`required: false` in `paper-plugin.yml`). When WorldEdit is installed, `/bg map set` uses its cuboid selection; otherwise the built-in selection wand is used instead. The InventoryFramework GUI library is shaded into the jar and needs no separate install.
 
 Restart the server with the jars in place. Folia is NOT supported (Paper/Leaf only).
@@ -111,7 +111,7 @@ Project documentation lives in place under [`docs/`](docs/) (dated design specs 
 - **Minecraft / Paper:** Paper 1.21.11 or newer. The descriptor declares `api-version: '1.21'`; the floor test lane compiles and tests against Paper 1.21.11 and the `paper26Test` lane against Paper 26.3. Paper 1.21.0–1.21.10 are not advertised or tested.
 - **Server software:** Folia is NOT supported (Paper/Leaf only).
 - **Java:** Java 25.
-- **PacketEvents:** required, exactly as declared in `paper-plugin.yml` (`required: true`, `join-classpath: true`). WorldEdit is the optional dependency (`required: false`) in the same file.
+- **PacketEvents:** optional and unused, exactly as declared in `paper-plugin.yml` (`required: false`, `join-classpath: true`); the plugin runs standalone without it, and when PacketEvents is present `join-classpath` still loads it first. WorldEdit is also optional (`required: false`) in the same file.
 - **Snapshot format:** format v3, reading v1/v2 snapshots.
 
 ### Known limitations
