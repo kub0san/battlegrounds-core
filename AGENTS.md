@@ -23,6 +23,9 @@ Paper plugin, Java 25, base package `com.hizeric.battlegrounds`. Licensed GPL-3.
   relocated to `com.hizeric.battlegrounds.inventoryframework` via Shadow for the GUIs.
 - Commands register through Paper's Brigadier lifecycle (`LifecycleEvents.COMMANDS` +
   `BasicCommand`); `paper-plugin.yml` has no `commands` section.
-- Block states plus registered block entities (containers incl. loot tables, signs) are restored;
-  other block-entity/furniture state is not.
+- Block-state snapshot/restore is test-covered. Block-entity handler families (inventory
+  containers, loot tables, signs, skulls, decorated pots, brushable blocks) are registered
+  and implemented in code but not yet test-verified per family at runtime, so treat that
+  coverage as implemented rather than verified, with no guarantee. Block-entity/furniture
+  state with no registered handler is not restored.
 - Paper/Leaf, not Folia.
