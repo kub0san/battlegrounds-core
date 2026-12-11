@@ -139,7 +139,7 @@ jobs:
 
           ### Dependencies
 
-          - PacketEvents: required as committed in `paper-plugin.yml` (`packetevents: required: true`, `join-classpath: true`, load BEFORE).
+          - PacketEvents: optional and unused as declared in `paper-plugin.yml` (`packetevents: required: false`, `join-classpath: true`, load BEFORE when present); the plugin runs standalone without it.
           - WorldEdit: optional (`required: false`).
 
           ---
