@@ -127,7 +127,7 @@ jobs:
 
           ### Known limitations
 
-          Block states and registered block entities are restored; other block-entity/furniture state is not restored.
+          Block-state snapshot/restore and the versioned snapshot codec (v3, reading v1/v2) are test-covered. Block-entity handler families (inventory containers, loot tables, signs, skulls, decorated pots, brushable blocks) are implemented in code but not yet test-verified per family, so no per-family restore guarantee; block-entity/furniture state with no registered handler is not restored.
 
           ### Install notes
 
