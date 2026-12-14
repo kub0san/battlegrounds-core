@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ArenaStoreTest {
@@ -138,6 +139,23 @@ class ArenaStoreTest {
         store.setRegion("default", second, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
 
         assertNull(store.spawn());
+    }
+
+    @Test
+    void invalidMapIdsAreRejectedAndDefaultMapIsUntouched() {
+        WorldMock world = server.addSimpleWorld("arena");
+        ArenaStore store = new ArenaStore(plugin, tempDir.toFile());
+        store.load();
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+
+        assertThrows(IllegalArgumentException.class,
+                () -> store.setRegion("a.b", world, new BlockPosition(0, 60, 0), new BlockPosition(9, 63, 9)));
+        assertThrows(IllegalArgumentException.class,
+                () -> store.setRegion("a".repeat(33), world, new BlockPosition(0, 60, 0), new BlockPosition(9, 63, 9)));
+
+        assertEquals(java.util.List.of("default"), store.mapIds());
+        assertEquals("default", store.activeMapId());
+        assertEquals(4, store.region().sizeX());
     }
 
     @Test
