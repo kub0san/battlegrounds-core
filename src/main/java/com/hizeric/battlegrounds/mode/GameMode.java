@@ -56,6 +56,15 @@ public interface GameMode {
         return true;
     }
 
+    /**
+     * A join that passed {@link #canJoin} failed afterwards (teleport, deployment, admission)
+     * before the roster join. Modes that captured state in {@code canJoin} must discard that
+     * just-made capture here, without applying it, so it cannot overwrite newer state later.
+     * Rollback paths after a roster join do not use this: they restore the capture instead.
+     */
+    default void discardJoinCapture(Player player) {
+    }
+
     /** A player connected to the server (distinct from round {@link #onJoin}). */
     default void onServerJoin(Player player) {
     }

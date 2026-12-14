@@ -69,6 +69,7 @@ class RoundServiceTest {
 
     @Test
     void joinRollsBackWhenTeleportIsCancelled() {
+        harness.player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 3));
         harness.server.getPluginManager().registerEvents(new Listener() {
             @EventHandler
             public void onTeleport(PlayerTeleportEvent event) {
@@ -79,6 +80,26 @@ class RoundServiceTest {
         assertFalse(harness.service.join(harness.player));
         assertFalse(harness.service.round().isParticipant(harness.player.getUniqueId()));
         assertEquals(RoundState.IDLE, harness.service.round().state());
+        // The capture made in canJoin was discarded, not left to overwrite newer inventory later.
+        assertFalse(harness.sessions.hasPending(harness.player.getUniqueId()));
+        assertEquals(Material.DIAMOND, harness.player.getInventory().getItem(0).getType());
+        assertEquals(3, harness.player.getInventory().getItem(0).getAmount());
+    }
+
+    @Test
+    void failedEvacuationDuringJoinLeavesNoPendingSnapshot() {
+        // A dead non-participant inside the footprint makes evacuateNonParticipants refuse.
+        PlayerMock bystander = harness.server.addPlayer();
+        bystander.teleport(new Location(harness.world, 3, 65, 3));
+        bystander.setHealth(0);
+        harness.player.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+
+        assertFalse(harness.service.join(harness.player));
+
+        assertFalse(harness.service.round().isParticipant(harness.player.getUniqueId()));
+        assertEquals(RoundState.IDLE, harness.service.round().state());
+        assertFalse(harness.sessions.hasPending(harness.player.getUniqueId()));
+        assertEquals(Material.DIAMOND, harness.player.getInventory().getItem(0).getType());
     }
 
     @Test
@@ -280,6 +301,7 @@ class RoundServiceTest {
 
     @Test
     void redirectedDeployTeleportIsRefused() {
+        harness.player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 2));
         harness.server.getPluginManager().registerEvents(new Listener() {
             @EventHandler
             public void onTeleport(PlayerTeleportEvent event) {
@@ -291,6 +313,9 @@ class RoundServiceTest {
 
         assertFalse(harness.service.join(harness.player));
         assertFalse(harness.service.round().isParticipant(harness.player.getUniqueId()));
+        assertFalse(harness.sessions.hasPending(harness.player.getUniqueId()));
+        assertEquals(Material.DIAMOND, harness.player.getInventory().getItem(0).getType());
+        assertEquals(2, harness.player.getInventory().getItem(0).getAmount());
     }
 
     @Test

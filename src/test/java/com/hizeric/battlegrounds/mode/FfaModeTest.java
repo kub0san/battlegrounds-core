@@ -191,12 +191,12 @@ class FfaModeTest {
         assertEquals(0, harness.mode.kills(killer.getUniqueId()));
     }
 
-    /** Makes the recovery file impossible to delete or tombstone (non-empty directory). */
+    /** Makes consumption impossible: the durable consumed marker cannot be persisted. */
     private void blockSnapshotConsumption(PlayerMock player) throws Exception {
-        Path file = tempDir.resolve("player-snapshots").resolve(player.getUniqueId() + ".yml");
-        Files.deleteIfExists(file);
-        Files.createDirectory(file);
-        Files.writeString(file.resolve("keep.txt"), "x");
+        Path marker = tempDir.resolve("player-snapshots")
+                .resolve(player.getUniqueId() + ".yml.consumed");
+        Files.createDirectory(marker);
+        Files.writeString(marker.resolve("keep.txt"), "x");
     }
 
     @Test

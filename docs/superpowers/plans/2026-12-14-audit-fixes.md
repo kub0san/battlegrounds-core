@@ -32,10 +32,10 @@
 
 **Files:** `round/RoundService.java`, `mode/FfaMode.java`, `player/PlayerSessionService.java`; tests `RoundServiceTest`, `PlayerSessionServiceTest`, `FfaModeTest`.
 
-- [ ] #11: on every post-`canJoin` failure return in `RoundService.join` (teleport false, deploy-region, evacuate, `round.join` false), consume/discard the capture just made. Test: cancelled deploy teleport leaves `hasPending == false`.
-- [ ] #18: per-file `IOException` catch around tombstone delete in `loadPending`; scan continues. Test: failing delete does not abort recovery scan.
-- [ ] #19: durable consumed marker written before `saveData` handoff is considered complete; marked snapshots are consume-only on load. Test: restart after failed consume does not re-apply.
-- [ ] Run `./gradlew.bat build`. Commit `fix(session): stop failed joins and restarts overwriting newer inventories (#11, #18, #19)`.
+- [x] #11: on every post-`canJoin` failure return in `RoundService.join` (teleport false, deploy-region, evacuate, `round.join` false), consume/discard the capture just made. Test: cancelled deploy teleport leaves `hasPending == false`.
+- [x] #18: per-file `IOException` catch around tombstone delete in `loadPending`; scan continues. Test: failing delete does not abort recovery scan.
+- [x] #19: durable consumed marker written before `saveData` handoff is considered complete; marked snapshots are consume-only on load. Test: restart after failed consume does not re-apply.
+- [x] Run `./gradlew.bat build`. Commit `fix(session): stop failed joins and restarts overwriting newer inventories (#11, #18, #19)`.
 
 ## Wave 2 — Map ids & command guards (#12, #17, #26, #27, #29)
 

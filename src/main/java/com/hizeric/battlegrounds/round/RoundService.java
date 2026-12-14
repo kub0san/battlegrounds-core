@@ -369,6 +369,8 @@ public final class RoundService {
             pendingTeleports.remove(uuid);
         }
         if (!teleported) {
+            // The capture made in canJoin must not leak: discard it without applying it.
+            modeCallback("discardJoinCapture", () -> mode.discardJoinCapture(player));
             message(player, "<red>Could not teleport you into the arena.");
             return false;
         }
@@ -376,6 +378,7 @@ public final class RoundService {
         // ended up inside the footprint.
         ArenaRegion deployRegion = arenaStore.region();
         if (deployRegion != null && !deployRegion.contains(player.getLocation())) {
+            modeCallback("discardJoinCapture", () -> mode.discardJoinCapture(player));
             message(player, "<red>Deployment did not reach the arena; you were not admitted.");
             return false;
         }
@@ -383,12 +386,14 @@ public final class RoundService {
         if (started && !evacuateNonParticipants(uuid)) {
             Location hub = hub();
             if (hub != null) player.teleport(hub);
+            modeCallback("discardJoinCapture", () -> mode.discardJoinCapture(player));
             message(player, "<red>The arena could not be cleared; deployment was cancelled.");
             return false;
         }
         if (!round.join(uuid, settings.get().roundDurationSeconds())) {
             Location hub = hub();
             if (hub != null) player.teleport(hub);
+            modeCallback("discardJoinCapture", () -> mode.discardJoinCapture(player));
             return false;
         }
         if (started) {

@@ -142,20 +142,95 @@ class PlayerSessionServiceTest {
         assertEquals(3, player.getInventory().getItem(0).getAmount());
     }
 
+    /** Makes the consumed marker impossible to persist (non-empty directory at the marker path). */
+    private void blockConsumedMarker(PlayerMock player) throws Exception {
+        Path marker = tempDir.resolve(player.getUniqueId() + ".yml.consumed");
+        Files.createDirectory(marker);
+        Files.writeString(marker.resolve("keep.txt"), "x");
+    }
+
     @Test
-    void undeletableRecoveryFileIsNotReportedAsARestoredSession() throws Exception {
+    void undeletableRecoveryFileIsConsumedByMarkerAndNeverReappliedAfterRestart() throws Exception {
         PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 3));
         assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
-        // Make the recovery file impossible to delete or tombstone (non-empty directory).
+        // Make the recovery file itself impossible to delete (non-empty directory).
         Path file = tempDir.resolve(player.getUniqueId() + ".yml");
         Files.delete(file);
         Files.createDirectory(file);
         Files.writeString(file.resolve("keep.txt"), "x");
         giveKit(player);
 
+        // Applied and saved; the separate durable marker is persisted before the handoff counts
+        // as complete, so consumption succeeds even though the snapshot file cannot be deleted.
+        assertTrue(sessions.restore(player));
+        assertFalse(sessions.hasSnapshot(player.getUniqueId()));
+
+        // The player plays on and obtains something new; a restart must not re-apply the snapshot.
+        player.getInventory().setItem(0, new ItemStack(Material.EMERALD, 5));
+        PlayerSessionService restarted = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+        assertTrue(restarted.isRecoveryScanComplete());
+        assertFalse(restarted.hasPending(player.getUniqueId()));
+        assertEquals(PlayerSessionService.RestoreOutcome.NO_SNAPSHOT, restarted.restoreOutcome(player));
+        assertEquals(Material.EMERALD, player.getInventory().getItem(0).getType());
+        assertEquals(5, player.getInventory().getItem(0).getAmount());
+    }
+
+    @Test
+    void failedConsumedMarkerRetainsSnapshotAndFailsLoud() throws Exception {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 3));
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+        blockConsumedMarker(player);
+        giveKit(player);
+
+        // The marker cannot be persisted: fail (severe logged) instead of relying on memory.
         assertFalse(sessions.restore(player));
-        // Still pending: a restart must not apply a stale copy over newer player data.
         assertTrue(sessions.hasSnapshot(player.getUniqueId()));
+    }
+
+    @Test
+    void discardPendingRemovesSnapshotWithoutApplyingIt() throws Exception {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 3));
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+
+        assertTrue(sessions.discardPending(player.getUniqueId()));
+        assertFalse(sessions.hasPending(player.getUniqueId()));
+        assertFalse(Files.exists(tempDir.resolve(player.getUniqueId() + ".yml")));
+        // Live inventory was never touched, and a restart resurrects nothing.
+        assertEquals(Material.DIAMOND, player.getInventory().getItem(0).getType());
+        PlayerSessionService restarted = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+        assertFalse(restarted.hasPending(player.getUniqueId()));
+    }
+
+    @Test
+    void undeletableTombstoneDoesNotAbortStartupScan() throws Exception {
+        PlayerMock plain = server.addPlayer();
+        plain.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(plain));
+
+        java.util.UUID tombstonePlayer = java.util.UUID.randomUUID();
+        Path tombstone = tempDir.resolve(tombstonePlayer + ".yml");
+        Files.writeString(tombstone, "consumed: true\n");
+        try {
+            Files.setAttribute(tombstone, "dos:readonly", true);
+        } catch (UnsupportedOperationException | java.io.IOException ignored) {
+            // Platform without DOS attributes: the delete below simply succeeds.
+        }
+        try {
+            PlayerSessionService restarted = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+
+            assertTrue(restarted.isRecoveryScanComplete());
+            assertTrue(restarted.hasSnapshot(plain.getUniqueId()));
+            assertFalse(restarted.hasPending(tombstonePlayer));
+        } finally {
+            try {
+                Files.setAttribute(tombstone, "dos:readonly", false);
+            } catch (UnsupportedOperationException | java.io.IOException ignored) {
+                // best-effort cleanup
+            }
+        }
     }
 
     @Test
@@ -213,25 +288,45 @@ class PlayerSessionServiceTest {
     }
 
     @Test
-    void retryAfterFailedConsumptionDoesNotReapplyTheSnapshot() throws Exception {
+    void appliedSnapshotIsNeverReappliedOverNewerInventory() throws Exception {
         PlayerMock player = server.addPlayer();
         player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 3));
         assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+        // The snapshot file itself cannot be deleted (non-empty directory), but the durable
+        // consumed marker beside it still completes consumption in the same run.
         Path file = tempDir.resolve(player.getUniqueId() + ".yml");
         Files.delete(file);
         Files.createDirectory(file);
         Files.writeString(file.resolve("keep.txt"), "x");
         giveKit(player);
 
+        assertTrue(sessions.restore(player));
+
+        // The player plays on and obtains something new; a repeat restore is a no-op and must
+        // never overwrite the newer inventory with the applied snapshot.
+        player.getInventory().setItem(0, new ItemStack(Material.EMERALD, 5));
+        assertFalse(sessions.restore(player));
+        assertEquals(Material.EMERALD, player.getInventory().getItem(0).getType());
+        assertEquals(5, player.getInventory().getItem(0).getAmount());
+    }
+
+    @Test
+    void retryAfterFailedConsumptionDoesNotReapplyTheSnapshot() throws Exception {
+        PlayerMock player = server.addPlayer();
+        player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 3));
+        assertEquals(CaptureResult.CAPTURED, sessions.capture(player));
+        blockConsumedMarker(player);
+        giveKit(player);
+
         // Applied and saved, but the recovery copy cannot be consumed yet.
         assertFalse(sessions.restore(player));
 
-        // The player plays on and obtains something new...
+        // The player plays on and obtains something new (in production quarantined offline)...
         player.getInventory().setItem(0, new ItemStack(Material.EMERALD, 5));
-        // ...then the recovery file becomes consumable again.
-        Files.delete(file.resolve("keep.txt"));
-        Files.delete(file);
-        Files.createFile(file);
+        // ...then the marker becomes writable again.
+        Path marker = tempDir.resolve(player.getUniqueId() + ".yml.consumed");
+        Files.delete(marker.resolve("keep.txt"));
+        Files.delete(marker);
 
         assertTrue(sessions.restore(player));
         // The retry only consumes the record; it must never overwrite the newer inventory.
