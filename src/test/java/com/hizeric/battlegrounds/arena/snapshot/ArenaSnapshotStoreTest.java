@@ -1,5 +1,8 @@
 package com.hizeric.battlegrounds.arena.snapshot;
 
+import com.hizeric.battlegrounds.arena.ArenaConfig;
+import com.hizeric.battlegrounds.arena.ArenaIntegrity;
+import com.hizeric.battlegrounds.arena.ArenaProtection;
 import com.hizeric.battlegrounds.arena.ArenaRegion;
 import com.hizeric.battlegrounds.arena.BlockPosition;
 import org.bukkit.Material;
@@ -12,7 +15,13 @@ import org.mockbukkit.mockbukkit.ServerMock;
 import org.mockbukkit.mockbukkit.world.WorldMock;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -87,5 +96,105 @@ class ArenaSnapshotStoreTest {
     void unsafeMapIdIsRejected() {
         ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
         assertThrows(IllegalArgumentException.class, () -> store.snapshotPath("../escape"));
+    }
+
+    @Test
+    void corruptPrimaryRecoversFromRotatedBackup() throws IOException {
+        world.getBlockAt(0, 64, 0).setType(Material.STONE);
+        ArenaRegion region = new ArenaRegion(world.getUID(), world.getName(),
+                new BlockPosition(0, 64, 0), new BlockPosition(1, 65, 1));
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+        ArenaSnapshot first = store.capture("default", region);
+        world.getBlockAt(0, 64, 0).setType(Material.DIRT);
+        store.capture("default", region);
+        assertTrue(Files.isRegularFile(store.snapshotPath("default").resolveSibling("snapshot.bin.bak1")));
+
+        Files.writeString(store.snapshotPath("default"), "corrupt");
+
+        assertEquals(first.contentFingerprint(), store.load("default").contentFingerprint());
+    }
+
+    @Test
+    void corruptPrimaryWithoutBackupStillFails() throws IOException {
+        ArenaRegion region = new ArenaRegion(world.getUID(), world.getName(),
+                new BlockPosition(0, 64, 0), new BlockPosition(1, 65, 1));
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+        store.capture("default", region);
+        Files.writeString(store.snapshotPath("default"), "corrupt");
+
+        assertThrows(IOException.class, () -> store.load("default"));
+    }
+
+    @Test
+    void refusesOversizedStagedSnapshot() throws IOException {
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+        Path staged = store.stagedPath("default");
+        Files.createDirectories(staged.getParent());
+        try (FileChannel channel = FileChannel.open(staged,
+                StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            channel.position(ArenaSnapshotStore.MAX_SNAPSHOT_BYTES);
+            channel.write(ByteBuffer.wrap(new byte[]{0}));
+        }
+
+        assertThrows(IOException.class, () -> store.loadStaged("default"));
+    }
+
+    @Test
+    void orphanStagedSnapshotIsDiscardedAtStartup() throws IOException {
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+        Path staged = store.stagedPath("default");
+        Files.createDirectories(staged.getParent());
+        Files.write(staged, new byte[]{1, 2, 3});
+
+        new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+
+        assertFalse(Files.exists(staged));
+    }
+
+    @Test
+    void captureFreezesTheRegionWhileScanning() throws IOException {
+        AtomicReference<ArenaProtection> protectionRef = new AtomicReference<>();
+        AtomicBoolean frozenDuringScan = new AtomicBoolean();
+        WorldMock frozenWorld = new WorldMock(Material.STONE, 128) {
+            @Override
+            public org.mockbukkit.mockbukkit.world.ChunkMock getChunkAt(int x, int z) {
+                frozenDuringScan.set(protectionRef.get() != null
+                        && protectionRef.get().isRestoreInProgress());
+                return super.getChunkAt(x, z);
+            }
+        };
+        server.addWorld(frozenWorld);
+        ArenaRegion region = new ArenaRegion(frozenWorld.getUID(), frozenWorld.getName(),
+                new BlockPosition(0, 60, 0), new BlockPosition(3, 65, 3));
+        ArenaProtection protection = new ArenaProtection(
+                () -> ArenaConfig.defaults(), () -> region, MockBukkit.createMockPlugin());
+        protectionRef.set(protection);
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+        store.setProtection(protection);
+
+        store.snapshotRegion("default", region);
+
+        assertTrue(frozenDuringScan.get(), "the scan must run while the restore freeze is active");
+        assertFalse(protection.isRestoreInProgress(), "the freeze must be released after the scan");
+    }
+
+    @Test
+    void captureMarksCleanOnlyWhenProtectionIsWired() throws IOException {
+        ArenaIntegrity integrity = new ArenaIntegrity(tempDir, Logger.getLogger("test"));
+        ArenaRegion region = new ArenaRegion(world.getUID(), world.getName(),
+                new BlockPosition(0, 64, 0), new BlockPosition(1, 65, 1));
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+        store.setIntegrity(integrity);
+        integrity.markDirty("default");
+
+        store.capture("default", region);
+        assertTrue(integrity.needsRestore("default"),
+                "an unfrozen capture must not declare the arena CLEAN");
+
+        store.setProtection(new ArenaProtection(
+                () -> ArenaConfig.defaults(), () -> region, MockBukkit.createMockPlugin()));
+        store.capture("default", region);
+        assertFalse(integrity.needsRestore("default"),
+                "a frozen capture is the baseline and may be marked CLEAN");
     }
 }

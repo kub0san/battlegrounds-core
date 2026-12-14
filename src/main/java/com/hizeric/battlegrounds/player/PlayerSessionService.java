@@ -1,5 +1,6 @@
 package com.hizeric.battlegrounds.player;
 
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -32,11 +33,13 @@ import java.util.logging.Logger;
  * per-property scope) so round kits/loadouts can never destroy it.
  *
  * <p>Durability contract (spec §7): capture writes a versioned, checksummed snapshot to a temp
- * file, forces it, and atomically renames it into place *before* any kit is granted; a failed
+ * file, forces it, best-effort forces the directory, and atomically renames it into place
+ * *before* any kit is granted; a failed
  * persist reports {@link CaptureResult#PERSIST_FAILED} and retains nothing. Restore applies the
  * snapshot, calls {@link Player#saveData()} so the restored state is in the player's `.dat`
  * file, and only then consumes the recovery copy (durable consumed marker first, then delete)
- * — a crash before that point leaves a valid `PENDING` snapshot for the recovery gate, a crash after it leaves the
+ * — a crash before that point leaves a valid `PENDING` snapshot for the recovery gate, a crash
+ * after it leaves the
  * original state durable. Corrupt/incompatible snapshots are retained, block recapture, and are
  * never partially applied. Main-thread only.</p>
  */
@@ -65,6 +68,13 @@ public final class PlayerSessionService {
 
     /** v4 adds absorption and total experience; v2/v3 files still decode with defaults. */
     private static final int FORMAT_VERSION = 4;
+
+    /**
+     * Refuse a recovery file larger than this before any YAML is parsed. A legitimate snapshot is
+     * 42 base64-encoded item stacks (nested containers included), which stays orders of magnitude
+     * below this; anything near it is corrupt or hostile and must not OOM the startup scan.
+     */
+    static final long MAX_SNAPSHOT_FILE_BYTES = 16L * 1024L * 1024L;
 
     private record Snapshot(ItemStack[] storage, ItemStack[] armor, ItemStack offhand,
                             ItemStack cursor, java.util.List<org.bukkit.potion.PotionEffect> effects,
@@ -409,13 +419,22 @@ public final class PlayerSessionService {
                     continue;
                 }
                 try {
+                    long size = Files.size(file);
+                    if (size > MAX_SNAPSHOT_FILE_BYTES) {
+                        blocked.add(uuid);
+                        logger.log(Level.SEVERE, "Preserved player snapshot " + file
+                                + " is too large (" + size + " bytes, max "
+                                + MAX_SNAPSHOT_FILE_BYTES + "); blocked for manual recovery "
+                                + "without loading it");
+                        continue;
+                    }
                     YamlConfiguration loaded = YamlConfiguration.loadConfiguration(file.toFile());
                     if (loaded.getBoolean("consumed", false)) {
                         consumeOnly(file, uuid);
                         continue;
                     }
                     snapshots.put(uuid, decode(loaded, uuid));
-                } catch (RuntimeException exception) {
+                } catch (IOException | RuntimeException exception) {
                     blocked.add(uuid);
                     logger.log(Level.SEVERE, "Preserved player snapshot " + file
                             + " cannot be read (corrupt, incomplete, or incompatible version); "
@@ -495,6 +514,7 @@ public final class PlayerSessionService {
         } catch (AtomicMoveNotSupportedException unsupported) {
             Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
         }
+        ArenaSnapshotStore.syncDirectory(directory);
     }
 
     private static void forceFile(Path file) throws IOException {
@@ -748,6 +768,7 @@ public final class PlayerSessionService {
             } catch (AtomicMoveNotSupportedException unsupported) {
                 Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
             }
+            ArenaSnapshotStore.syncDirectory(directory);
             return true;
         } catch (IOException | RuntimeException exception) {
             logger.log(Level.SEVERE, "Could not persist the consumed marker for " + uuid + " in "
