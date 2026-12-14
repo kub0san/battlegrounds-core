@@ -26,7 +26,7 @@ import java.util.Map;
 public final class ArenaCaptureService {
 
     public record Pending(String mapId, ArenaSnapshot candidate, SnapshotDiff.Report report,
-                          String comparisonNote, long expiresAtMillis) {
+                          String comparisonNote, long expiresAtMillis, ArenaRegion region) {
     }
 
     private final ArenaSnapshotStore store;
@@ -73,7 +73,8 @@ public final class ArenaCaptureService {
             note = report.identical() ? "identical to the current baseline" : "compared with the current baseline";
         }
         store.stage(id, candidate);
-        Pending entry = new Pending(id, candidate, report, note, System.currentTimeMillis() + timeoutMillis);
+        Pending entry = new Pending(id, candidate, report, note,
+                System.currentTimeMillis() + timeoutMillis, region);
         pending.put(id, entry);
         return entry;
     }
@@ -82,8 +83,15 @@ public final class ArenaCaptureService {
     public void confirm(String mapId) throws IOException {
         expire();
         String id = ArenaIntegrity.key(mapId);
-        if (pending.remove(id) == null) throw new IllegalStateException("nothing is staged for map '" + id + "' (or it expired)");
+        Pending entry = pending.get(id);
+        if (entry == null) throw new IllegalStateException("nothing is staged for map '" + id + "' (or it expired)");
+        // Keep the pending entry until the promote succeeds: a failed promote must stay confirmable.
         store.promoteStaged(id);
+        pending.remove(id);
+        // Mirror the direct capture path: bless the captured furniture, then clear round leftovers.
+        // Doing it after the promote means a cancelled or failed capture has no arena side effects.
+        EntitySweeper.tagFurniture(entry.region());
+        EntitySweeper.sweep(entry.region());
     }
 
     public void cancel(String mapId) throws IOException {

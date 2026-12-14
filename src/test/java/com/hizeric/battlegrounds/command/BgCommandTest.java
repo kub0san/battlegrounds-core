@@ -91,7 +91,7 @@ class BgCommandTest {
     }
 
     @Test
-    void captureIsAllowedWhileLockedForRecovery() throws Exception {
+    void captureIsRefusedWhileLockedAndPointsAtStagedRecovery() throws Exception {
         harness.player.setOp(true);
         harness.player.teleport(new Location(harness.hubWorld, 0, 64, 0));
         harness.service.round().recover();
@@ -100,8 +100,34 @@ class BgCommandTest {
 
         command.execute(harness.player, new String[]{"map", "capture"});
 
-        assertEquals("minecraft:stone",
+        // The baseline must not be overwritten by the unverified world.
+        assertEquals("minecraft:air",
                 harness.snapshots.load("default").stateAt(1, 64, 1));
+        assertTrue(harness.player.nextMessage().contains("stage force"));
+    }
+
+    @Test
+    void stagedForceCaptureStillRecoversALockedArena() throws Exception {
+        harness.player.setOp(true);
+        harness.service.round().recover();
+        harness.service.round().restoreFailed();
+        harness.world.getBlockAt(1, 64, 1).setType(org.bukkit.Material.STONE);
+        var regen = com.hizeric.battlegrounds.arena.ArenaRegeneration.start(
+                harness.plugin, tempDir.resolve("battleground").toFile(), null);
+        var cmd = new BgCommand(harness.plugin, harness.service, harness.store, harness.snapshots,
+                harness.settings, harness.protection, harness.status, regen,
+                new com.hizeric.battlegrounds.gui.GuiService(harness.plugin, harness.service,
+                        harness.credits, harness.loadouts, harness.market));
+        try {
+            cmd.execute(harness.player, new String[]{"arena", "capture", "stage", "force"});
+            assertTrue(regen.capture().pending("default") != null);
+
+            cmd.execute(harness.player, new String[]{"arena", "capture", "confirm"});
+
+            assertEquals("minecraft:stone", regen.snapshots().load("default").stateAt(1, 64, 1));
+        } finally {
+            regen.shutdown();
+        }
     }
 
     @Test
