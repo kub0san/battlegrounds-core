@@ -214,6 +214,44 @@ class MarketServiceTest {
                 harness.loadouts.consumableCount(player.getUniqueId(), Material.COOKED_BEEF));
     }
 
+    @Test
+    void applyFailureAfterCommitIsSurfacedAndChargedExactlyOnce() {
+        // fits() passes on the proposed copy (slot 35 holds a x1 golden-apple template, so
+        // the purchased apple merges in), but applyTo harvests the live x64 apple stack
+        // into that slot first — the merge then has no room and applyTo returns false.
+        ItemStack[] baseStorage = new ItemStack[36];
+        for (int i = 0; i < 35; i++) baseStorage[i] = new ItemStack(Material.STONE, 64);
+        baseStorage[35] = new ItemStack(Material.GOLDEN_APPLE);
+        harness.loadouts.startPlayer(player.getUniqueId(),
+                new com.hizeric.battlegrounds.loadout.BaseKitAssignment("ffa", baseStorage,
+                        new ItemStack[4], null, Map.of()),
+                PurchasedEquipment.empty());
+        harness.loadouts.state(player.getUniqueId()).orElseThrow().markDeployed();
+        ItemStack[] live = new ItemStack[36];
+        for (int i = 0; i < 35; i++) live[i] = new ItemStack(Material.STONE, 64);
+        live[35] = new ItemStack(Material.GOLDEN_APPLE, 64);
+        player.getInventory().setStorageContents(live);
+        harness.credits.award(player.getUniqueId(), 100);
+        while (player.nextMessage() != null) { /* drain join-era messages */ }
+
+        assertEquals(PurchaseResult.FAILURE_TO_APPLY, harness.market.purchase(player, "golden_apple"));
+
+        // Committed exactly once: charged once, counted once, owned in authoritative state.
+        assertEquals(60, harness.credits.balance(player.getUniqueId()));
+        assertEquals(1, harness.market.purchaseCount(player.getUniqueId(), "golden_apple"));
+        assertEquals(1, harness.loadouts.consumableCount(player.getUniqueId(), Material.GOLDEN_APPLE));
+
+        // Honest surfacing: told it is charged but not yet placed; never told "complete".
+        StringBuilder messages = new StringBuilder();
+        for (String m = player.nextMessage(); m != null; m = player.nextMessage()) {
+            messages.append(m).append('\n');
+        }
+        assertTrue(messages.toString().contains("could not be placed"),
+                "expected honest failure message, got: " + messages);
+        assertTrue(!messages.toString().contains("Purchase complete"),
+                "must not claim success, got: " + messages);
+    }
+
     private ItemStack findStack(Material material) {
         for (ItemStack stack : player.getInventory().getStorageContents()) {
             if (stack != null && stack.getType() == material) return stack;

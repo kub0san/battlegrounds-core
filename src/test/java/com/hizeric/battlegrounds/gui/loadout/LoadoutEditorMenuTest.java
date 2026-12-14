@@ -11,7 +11,10 @@ import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
 import java.nio.file.Path;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LoadoutEditorMenuTest {
@@ -196,6 +199,77 @@ class LoadoutEditorMenuTest {
         assertTrue(topAfter.getSize() == 27);
         var discard = topAfter.getItem(15); // RED_WOOL Discard at x=6, y=1
         assertTrue(discard != null && discard.getType() == org.bukkit.Material.RED_WOOL);
+    }
+
+    @Test
+    void failedApplyPreservesCursorStack() {
+        harness.service.join(harness.player);
+        // Overflow state: base storage+offhand full, so the purchased shield fits nowhere
+        // and applyTo returns false leaving the live inventory (incl. cursor) untouched.
+        org.bukkit.inventory.ItemStack[] baseStorage = new org.bukkit.inventory.ItemStack[36];
+        for (int i = 0; i < baseStorage.length; i++) {
+            baseStorage[i] = new org.bukkit.inventory.ItemStack(org.bukkit.Material.STONE, 64);
+        }
+        org.bukkit.inventory.ItemStack[] purchasedStorage = new org.bukkit.inventory.ItemStack[36];
+        purchasedStorage[0] = new org.bukkit.inventory.ItemStack(org.bukkit.Material.SHIELD);
+        harness.loadouts.startPlayer(harness.player.getUniqueId(),
+                new com.hizeric.battlegrounds.loadout.BaseKitAssignment("ffa", baseStorage,
+                        new org.bukkit.inventory.ItemStack[4],
+                        new org.bukkit.inventory.ItemStack(org.bukkit.Material.STONE), java.util.Map.of()),
+                new com.hizeric.battlegrounds.loadout.PurchasedEquipment(purchasedStorage,
+                        new org.bukkit.inventory.ItemStack[4], null, java.util.Map.of()));
+        harness.player.setItemOnCursor(
+                new org.bukkit.inventory.ItemStack(org.bukkit.Material.DIAMOND));
+
+        new LoadoutEditorMenu(harness.gui, harness.player).finishClose();
+
+        var cursor = harness.player.getItemOnCursor();
+        assertNotNull(cursor);
+        assertEquals(org.bukkit.Material.DIAMOND, cursor.getType());
+    }
+
+    // MockBukkit event dispatch skips disabled plugins' listeners, so the onDisable close
+    // (closeAll -> close event -> handler) cannot be driven via closeInventory() once the
+    // plugin reports disabled. Invoke the handler directly: it must finalise, not schedule.
+    @Test
+    void dirtyEditorCloseWhileDisabledDoesNotReopenOrThrow() {
+        harness.service.join(harness.player);
+        var menu = new LoadoutEditorMenu(harness.gui, harness.player);
+        long token = harness.gui.register(harness.player);
+        setPluginEnabled(false);
+
+        assertDoesNotThrow(() -> menu.onClose(token));
+        harness.server.getScheduler().performTicks(2);
+
+        assertFalse(harness.gui.hasOpenMenu(harness.player));
+    }
+
+    @Test
+    void discardConfirmCloseWhileDisabledDoesNotReopenEditor() {
+        harness.service.join(harness.player);
+        var menu = new DiscardConfirmMenu(harness.gui, harness.player,
+                new DiscardConfirmMenu.StagedState(new org.bukkit.inventory.ItemStack[36],
+                        new org.bukkit.inventory.ItemStack[4], null));
+        long token = harness.gui.register(harness.player);
+        setPluginEnabled(false);
+
+        assertDoesNotThrow(() -> menu.onClose(token));
+        harness.server.getScheduler().performTicks(2);
+
+        assertFalse(harness.gui.hasOpenMenu(harness.player));
+    }
+
+    // disablePlugin() would also unregister the IF listeners, masking the close handler;
+    // flipping isEnabled simulates the onDisable window while events still dispatch.
+    private void setPluginEnabled(boolean enabled) {
+        try {
+            var field = org.bukkit.plugin.java.JavaPlugin.class.getDeclaredField("isEnabled");
+            field.setAccessible(true);
+            field.setBoolean(harness.plugin, enabled);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("could not flip plugin isEnabled", e);
+        }
+        assertEquals(enabled, harness.plugin.isEnabled());
     }
 
     private org.bukkit.inventory.Inventory openEditorWithShield() {
