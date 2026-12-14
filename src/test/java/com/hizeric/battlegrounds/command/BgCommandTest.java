@@ -13,6 +13,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -275,6 +276,88 @@ class BgCommandTest {
 
         assertEquals("fresh", harness.store.activeMapId());
         assertTrue(harness.snapshots.exists("fresh"));
+    }
+
+    @Test
+    void mapSetRejectsDotAndOverlongNamesWithoutTouchingDefault() {
+        harness.player.setOp(true);
+
+        command.execute(harness.player, new String[]{"map", "set", "a.b"});
+        assertTrue(harness.player.nextMessage().contains("Invalid map name"));
+        command.execute(harness.player, new String[]{"map", "set", "a".repeat(33)});
+        assertTrue(harness.player.nextMessage().contains("Invalid map name"));
+
+        assertEquals(List.of("default"), harness.store.mapIds());
+        assertEquals("default", harness.store.activeMapId());
+        assertEquals(16, harness.store.region().sizeX());
+    }
+
+    @Test
+    void captureConfirmRefusedWhileRunning() {
+        harness.player.setOp(true);
+        var regen = com.hizeric.battlegrounds.arena.ArenaRegeneration.start(
+                harness.plugin, tempDir.resolve("battleground").toFile(), null);
+        var cmd = new BgCommand(harness.plugin, harness.service, harness.store, harness.snapshots,
+                harness.settings, harness.protection, harness.status, regen,
+                new com.hizeric.battlegrounds.gui.GuiService(harness.plugin, harness.service,
+                        harness.credits, harness.loadouts, harness.market));
+        harness.service.startRound();
+
+        cmd.execute(harness.player, new String[]{"arena", "capture", "confirm"});
+
+        assertTrue(harness.player.nextMessage().contains("only allowed while idle or locked"));
+        regen.shutdown();
+    }
+
+    @Test
+    void quitClearsSelection() {
+        harness.player.setOp(true);
+        harness.player.teleport(new Location(harness.world, 0, 60, 0));
+        command.execute(harness.player, new String[]{"pos1"});
+        harness.player.teleport(new Location(harness.world, 3, 62, 4));
+        command.execute(harness.player, new String[]{"pos2"});
+        while (harness.player.nextMessage() != null) {
+            // drain pos1/pos2 + "both corners" confirmations
+        }
+
+        harness.server.getPluginManager().callEvent(new org.bukkit.event.player.PlayerQuitEvent(
+                harness.player, (net.kyori.adventure.text.Component) null));
+        command.execute(harness.player, new String[]{"setregion"});
+
+        assertTrue(harness.player.nextMessage().contains("Set pos1 and pos2"));
+        assertEquals(16, harness.store.region().sizeX());
+    }
+
+    @Test
+    void setHubPreservesConfigComments() throws Exception {
+        harness.player.setOp(true);
+        var folder = harness.plugin.getDataFolder().toPath();
+        java.nio.file.Files.createDirectories(folder);
+        var file = folder.resolve("config.yml");
+        java.nio.file.Files.writeString(file,
+                "# operator docs\nhub:\n  world: hub\n  x: 0.5 # keep me\n  y: 64.0\n  z: 0.5\n  yaw: 0.0\n  pitch: 0.0\nother: 1\n");
+        harness.player.teleport(new Location(harness.hubWorld, 10, 64, 10));
+
+        command.execute(harness.player, new String[]{"sethub"});
+
+        String text = java.nio.file.Files.readString(file);
+        assertTrue(text.contains("# operator docs"), text);
+        assertTrue(text.contains("# keep me"), text);
+        assertTrue(text.contains("other: 1"), text);
+        assertEquals(10.0, harness.settings.get().hub().getX());
+        java.nio.file.Files.deleteIfExists(file);
+    }
+
+    @Test
+    void failedAtomicSaveLeavesOriginalFileIntact() throws Exception {
+        var target = tempDir.resolve("config.yml");
+        java.nio.file.Files.createDirectories(target);
+        var sentinel = target.resolve("sentinel.txt");
+        java.nio.file.Files.writeString(sentinel, "original");
+
+        assertThrows(java.io.IOException.class, () -> BgCommand.saveAtomically(target, "replacement"));
+
+        assertEquals("original", java.nio.file.Files.readString(sentinel));
     }
 
     @Test
