@@ -36,6 +36,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -200,6 +201,19 @@ class BlockEntityHandlerTest {
         brushable.setItem(null);
         assertTrue(registry.apply(brushable, payload));
         assertEquals(Material.EMERALD, brushable.getItem().getType());
+    }
+
+    @Test
+    void threeBytePayloadIsNotTreatedAsLegacy() throws IOException {
+        BlockEntityRegistry registry = registry(new InventoryEntityHandler());
+        Chest chest = (Chest) blockAt(Material.CHEST).getState();
+        // Exactly 3 bytes: the old guard let this through and then read payload[3], throwing
+        // ArrayIndexOutOfBounds. If it were still classified as a legacy envelope, legacyMatches
+        // would read the UTF id "A", find no handler and return true; with the fixed guard it is a
+        // truncated segmented envelope and is rejected as corrupt instead.
+        byte[] threeBytes = {0, 1, 'A'};
+        assertThrows(IOException.class, () -> registry.matches(chest, threeBytes));
+        assertThrows(IOException.class, () -> registry.apply(chest, threeBytes));
     }
 
     private static String plain(Component component) {

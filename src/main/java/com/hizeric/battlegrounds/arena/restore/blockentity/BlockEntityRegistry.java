@@ -120,7 +120,7 @@ public final class BlockEntityRegistry {
      * and the following bytes are printable ASCII.
      */
     private static boolean isLegacy(byte[] payload) {
-        if (payload == null || payload.length < 3) return false;
+        if (payload == null || payload.length < 4) return false; // the segment count is 4 bytes
         int count = ((payload[0] & 0xFF) << 24) | ((payload[1] & 0xFF) << 16)
                 | ((payload[2] & 0xFF) << 8) | (payload[3] & 0xFF);
         if (count >= 1 && count <= 16) return false; // segmented
