@@ -253,6 +253,11 @@ public final class ArenaRestoreEngine implements RestoreHandle {
     }
 
     @Override
+    public boolean restoreSucceeded() {
+        return phase == Phase.SUCCEEDED;
+    }
+
+    @Override
     public int progressPercent() {
         switch (phase) {
             case SUCCEEDED:
@@ -337,6 +342,9 @@ public final class ArenaRestoreEngine implements RestoreHandle {
     private void drainLoaded() {
         Loaded event;
         while ((event = loadedEvents.poll()) != null) {
+            // Invariant: generation changes only in stopCurrent/beginRestore, which zero loading/
+            // scanning, so a stale event owns no slot in the current counters and must not decrement
+            // them (that would steal a slot from a load of the new restore). Keep the two in step.
             if (event.generation() != generation) continue;
             loading--;
             Job job = event.job();
@@ -354,6 +362,7 @@ public final class ArenaRestoreEngine implements RestoreHandle {
     private void drainScanned() {
         Scanned event;
         while ((event = scannedEvents.poll()) != null) {
+            // Same generation invariant as drainLoaded: stale events own no current slot.
             if (event.generation() != generation) continue;
             scanning--;
             Job job = event.job();
@@ -695,7 +704,13 @@ public final class ArenaRestoreEngine implements RestoreHandle {
             logger.warning("Arena restore could not release " + stuck.size()
                     + " chunk ticket(s); they stay held until the next restore retries them.");
         }
-        if (!wasRunning) return;
+        if (!wasRunning) {
+            // Release a snapshot/palette left by a rejected (never-running) restore too.
+            jobs = List.of();
+            snapshot = null;
+            palette = null;
+            return;
+        }
 
         phase = terminal;
         RestoreResult.Outcome outcome = switch (terminal) {
@@ -704,12 +719,11 @@ public final class ArenaRestoreEngine implements RestoreHandle {
             default -> RestoreResult.Outcome.CANCELLED;
         };
         lastResult = result(outcome, reason);
-        if (integrity != null && mapId != null) {
-            integrity.mark(mapId, switch (terminal) {
-                case SUCCEEDED -> ArenaIntegrity.State.CLEAN;
-                case FAILED -> ArenaIntegrity.State.FAILED;
-                default -> ArenaIntegrity.State.DIRTY;
-            });
+        // A verified restore is not yet a reopened arena: RoundService marks CLEAN only after its
+        // post-restore readiness check, so a later failure cannot leave CLEAN behind a LOCKED round.
+        if (integrity != null && mapId != null && terminal != Phase.SUCCEEDED) {
+            integrity.mark(mapId, terminal == Phase.FAILED
+                    ? ArenaIntegrity.State.FAILED : ArenaIntegrity.State.DIRTY);
         }
         if (terminal == Phase.FAILED) logger.severe("Arena restore for map '" + mapId + "' " + lastResult);
         else logger.info("Arena restore for map '" + mapId + "' " + lastResult);
@@ -749,6 +763,11 @@ public final class ArenaRestoreEngine implements RestoreHandle {
         loadRetries = 0;
         scanRetries = 0;
         jobs = List.of();
+        snapshot = null;
+        palette = null;
+        // Zeroed here as well as in stopCurrent so the generation invariant above holds locally.
+        loading = 0;
+        scanning = 0;
     }
 
     private ExecutorService executor() {

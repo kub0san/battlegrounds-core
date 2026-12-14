@@ -13,6 +13,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -90,7 +91,7 @@ class BgCommandTest {
     }
 
     @Test
-    void captureIsAllowedWhileLockedForRecovery() throws Exception {
+    void captureIsRefusedWhileLockedAndPointsAtStagedRecovery() throws Exception {
         harness.player.setOp(true);
         harness.player.teleport(new Location(harness.hubWorld, 0, 64, 0));
         harness.service.round().recover();
@@ -99,8 +100,35 @@ class BgCommandTest {
 
         command.execute(harness.player, new String[]{"map", "capture"});
 
-        assertEquals("minecraft:stone",
+        // The baseline must not be overwritten by the unverified world.
+        assertEquals("minecraft:air",
                 harness.snapshots.load("default").stateAt(1, 64, 1));
+        assertTrue(harness.player.nextMessage().contains("stage force"));
+    }
+
+    @Test
+    void stagedForceCaptureStillRecoversALockedArena() throws Exception {
+        harness.player.setOp(true);
+        harness.service.round().recover();
+        harness.service.round().restoreFailed();
+        harness.world.getBlockAt(1, 64, 1).setType(org.bukkit.Material.STONE);
+        var regen = com.hizeric.battlegrounds.arena.ArenaRegeneration.start(
+                harness.plugin, tempDir.resolve("battleground").toFile(),
+                com.hizeric.battlegrounds.arena.ArenaConfig.defaults(), java.util.List.of());
+        var cmd = new BgCommand(harness.plugin, harness.service, harness.store, harness.snapshots,
+                harness.settings, harness.protection, harness.status, regen,
+                new com.hizeric.battlegrounds.gui.GuiService(harness.plugin, harness.service,
+                        harness.credits, harness.loadouts, harness.market));
+        try {
+            cmd.execute(harness.player, new String[]{"arena", "capture", "stage", "force"});
+            assertTrue(regen.capture().pending("default") != null);
+
+            cmd.execute(harness.player, new String[]{"arena", "capture", "confirm"});
+
+            assertEquals("minecraft:stone", regen.snapshots().load("default").stateAt(1, 64, 1));
+        } finally {
+            regen.shutdown();
+        }
     }
 
     @Test
@@ -222,6 +250,55 @@ class BgCommandTest {
     }
 
     @Test
+    void nonAdminWandInteractionIsNotCancelled() {
+        harness.player.setOp(true);
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        var wand = wandInInventory();
+        harness.player.setOp(false);
+        harness.player.getInventory().setItemInMainHand(wand);
+
+        var event = new org.bukkit.event.player.PlayerInteractEvent(harness.player,
+                org.bukkit.event.block.Action.LEFT_CLICK_BLOCK, wand,
+                harness.world.getBlockAt(20, 60, 20), org.bukkit.block.BlockFace.UP,
+                org.bukkit.inventory.EquipmentSlot.HAND);
+        harness.server.getPluginManager().callEvent(event);
+
+        assertFalse(event.isCancelled());
+    }
+
+    @Test
+    void offHandWandSelectsAndCancels() {
+        harness.player.setOp(true);
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        var wand = wandInInventory();
+        harness.player.getInventory().setItemInMainHand(null);
+        harness.player.getInventory().setItemInOffHand(wand);
+
+        var left = new org.bukkit.event.player.PlayerInteractEvent(harness.player,
+                org.bukkit.event.block.Action.LEFT_CLICK_BLOCK, wand,
+                harness.world.getBlockAt(20, 60, 20), org.bukkit.block.BlockFace.UP,
+                org.bukkit.inventory.EquipmentSlot.OFF_HAND);
+        harness.server.getPluginManager().callEvent(left);
+        assertTrue(left.isCancelled());
+
+        var right = new org.bukkit.event.player.PlayerInteractEvent(harness.player,
+                org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK, wand,
+                harness.world.getBlockAt(23, 62, 23), org.bukkit.block.BlockFace.UP,
+                org.bukkit.inventory.EquipmentSlot.OFF_HAND);
+        harness.server.getPluginManager().callEvent(right);
+        assertTrue(right.isCancelled());
+
+        harness.player.teleport(new Location(harness.hubWorld, 0, 64, 0));
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        assertTrue(harness.store.mapIds().contains("other"));
+
+        var broken = new org.bukkit.event.block.BlockBreakEvent(
+                harness.world.getBlockAt(30, 64, 30), harness.player);
+        harness.server.getPluginManager().callEvent(broken);
+        assertTrue(broken.isCancelled(), "an off-hand wand also cancels block break");
+    }
+
+    @Test
     void mapSetWithExistingDefaultFails() {
         harness.player.setOp(true);
 
@@ -275,6 +352,89 @@ class BgCommandTest {
 
         assertEquals("fresh", harness.store.activeMapId());
         assertTrue(harness.snapshots.exists("fresh"));
+    }
+
+    @Test
+    void mapSetRejectsDotAndOverlongNamesWithoutTouchingDefault() {
+        harness.player.setOp(true);
+
+        command.execute(harness.player, new String[]{"map", "set", "a.b"});
+        assertTrue(harness.player.nextMessage().contains("Invalid map name"));
+        command.execute(harness.player, new String[]{"map", "set", "a".repeat(33)});
+        assertTrue(harness.player.nextMessage().contains("Invalid map name"));
+
+        assertEquals(List.of("default"), harness.store.mapIds());
+        assertEquals("default", harness.store.activeMapId());
+        assertEquals(16, harness.store.region().sizeX());
+    }
+
+    @Test
+    void captureConfirmRefusedWhileRunning() {
+        harness.player.setOp(true);
+        var regen = com.hizeric.battlegrounds.arena.ArenaRegeneration.start(
+                harness.plugin, tempDir.resolve("battleground").toFile(),
+                com.hizeric.battlegrounds.arena.ArenaConfig.defaults(), java.util.List.of());
+        var cmd = new BgCommand(harness.plugin, harness.service, harness.store, harness.snapshots,
+                harness.settings, harness.protection, harness.status, regen,
+                new com.hizeric.battlegrounds.gui.GuiService(harness.plugin, harness.service,
+                        harness.credits, harness.loadouts, harness.market));
+        harness.service.startRound();
+
+        cmd.execute(harness.player, new String[]{"arena", "capture", "confirm"});
+
+        assertTrue(harness.player.nextMessage().contains("only allowed while idle or locked"));
+        regen.shutdown();
+    }
+
+    @Test
+    void quitClearsSelection() {
+        harness.player.setOp(true);
+        harness.player.teleport(new Location(harness.world, 0, 60, 0));
+        command.execute(harness.player, new String[]{"pos1"});
+        harness.player.teleport(new Location(harness.world, 3, 62, 4));
+        command.execute(harness.player, new String[]{"pos2"});
+        while (harness.player.nextMessage() != null) {
+            // drain pos1/pos2 + "both corners" confirmations
+        }
+
+        harness.server.getPluginManager().callEvent(new org.bukkit.event.player.PlayerQuitEvent(
+                harness.player, (net.kyori.adventure.text.Component) null));
+        command.execute(harness.player, new String[]{"setregion"});
+
+        assertTrue(harness.player.nextMessage().contains("Set pos1 and pos2"));
+        assertEquals(16, harness.store.region().sizeX());
+    }
+
+    @Test
+    void setHubPreservesConfigComments() throws Exception {
+        harness.player.setOp(true);
+        var folder = harness.plugin.getDataFolder().toPath();
+        java.nio.file.Files.createDirectories(folder);
+        var file = folder.resolve("config.yml");
+        java.nio.file.Files.writeString(file,
+                "# operator docs\nhub:\n  world: hub\n  x: 0.5 # keep me\n  y: 64.0\n  z: 0.5\n  yaw: 0.0\n  pitch: 0.0\nother: 1\n");
+        harness.player.teleport(new Location(harness.hubWorld, 10, 64, 10));
+
+        command.execute(harness.player, new String[]{"sethub"});
+
+        String text = java.nio.file.Files.readString(file);
+        assertTrue(text.contains("# operator docs"), text);
+        assertTrue(text.contains("# keep me"), text);
+        assertTrue(text.contains("other: 1"), text);
+        assertEquals(10.0, harness.settings.get().hub().getX());
+        java.nio.file.Files.deleteIfExists(file);
+    }
+
+    @Test
+    void failedAtomicSaveLeavesOriginalFileIntact() throws Exception {
+        var target = tempDir.resolve("config.yml");
+        java.nio.file.Files.createDirectories(target);
+        var sentinel = target.resolve("sentinel.txt");
+        java.nio.file.Files.writeString(sentinel, "original");
+
+        assertThrows(java.io.IOException.class, () -> BgCommand.saveAtomically(target, "replacement"));
+
+        assertEquals("original", java.nio.file.Files.readString(sentinel));
     }
 
     @Test

@@ -1,16 +1,20 @@
 package com.hizeric.battlegrounds.round;
 
+import com.hizeric.battlegrounds.arena.ArenaIntegrity;
 import com.hizeric.battlegrounds.arena.ArenaReadiness;
 import com.hizeric.battlegrounds.arena.ArenaStatus;
 import com.hizeric.battlegrounds.arena.BlockPosition;
 import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.kit.KitDefinition;
+import com.hizeric.battlegrounds.mode.EliminationContext;
+import com.hizeric.battlegrounds.mode.EliminationDecision;
 import com.hizeric.battlegrounds.mode.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
@@ -27,6 +31,10 @@ import org.mockbukkit.mockbukkit.entity.PlayerMock;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -69,6 +77,7 @@ class RoundServiceTest {
 
     @Test
     void joinRollsBackWhenTeleportIsCancelled() {
+        harness.player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 3));
         harness.server.getPluginManager().registerEvents(new Listener() {
             @EventHandler
             public void onTeleport(PlayerTeleportEvent event) {
@@ -79,6 +88,26 @@ class RoundServiceTest {
         assertFalse(harness.service.join(harness.player));
         assertFalse(harness.service.round().isParticipant(harness.player.getUniqueId()));
         assertEquals(RoundState.IDLE, harness.service.round().state());
+        // The capture made in canJoin was discarded, not left to overwrite newer inventory later.
+        assertFalse(harness.sessions.hasPending(harness.player.getUniqueId()));
+        assertEquals(Material.DIAMOND, harness.player.getInventory().getItem(0).getType());
+        assertEquals(3, harness.player.getInventory().getItem(0).getAmount());
+    }
+
+    @Test
+    void failedEvacuationDuringJoinLeavesNoPendingSnapshot() {
+        // A dead non-participant inside the footprint makes evacuateNonParticipants refuse.
+        PlayerMock bystander = harness.server.addPlayer();
+        bystander.teleport(new Location(harness.world, 3, 65, 3));
+        bystander.setHealth(0);
+        harness.player.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
+
+        assertFalse(harness.service.join(harness.player));
+
+        assertFalse(harness.service.round().isParticipant(harness.player.getUniqueId()));
+        assertEquals(RoundState.IDLE, harness.service.round().state());
+        assertFalse(harness.sessions.hasPending(harness.player.getUniqueId()));
+        assertEquals(Material.DIAMOND, harness.player.getInventory().getItem(0).getType());
     }
 
     @Test
@@ -119,6 +148,45 @@ class RoundServiceTest {
         assertTrue(harness.service.retryRestore());
         assertEquals(RoundState.RESTORING, harness.service.round().state());
         assertEquals(2, harness.restore.beginCount());
+    }
+
+    @Test
+    void cancelledRestoreLocksInsteadOfReopening() {
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN);
+        assertEquals(RoundState.RESTORING, harness.service.round().state());
+
+        harness.restore.cancel();
+        harness.service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+    }
+
+    @Test
+    void idleRestoreDoesNotReopen() {
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN);
+        assertEquals(RoundState.RESTORING, harness.service.round().state());
+
+        harness.restore.goIdle();
+        harness.service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+    }
+
+    @Test
+    void hungRestoreIsLockedByWatchdogAfterBound() {
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN);
+        harness.restore.hang = true;
+
+        for (int i = 0; i < RoundService.RESTORE_NO_PROGRESS_TIMEOUT_TICKS + 1
+                && harness.service.round().state() == RoundState.RESTORING; i++) {
+            harness.service.tickRestore();
+        }
+
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+        assertFalse(harness.restore.isRestoring());
     }
 
     @Test
@@ -181,6 +249,34 @@ class RoundServiceTest {
         harness.service.reload();
 
         assertEquals(300, harness.settings.get().roundDurationSeconds());
+    }
+
+    @Test
+    void reloadAppliesArenaEngineConfig() throws IOException {
+        var regen = com.hizeric.battlegrounds.arena.ArenaRegeneration.start(
+                harness.plugin, tempDir.resolve("regen").toFile(),
+                com.hizeric.battlegrounds.arena.ArenaConfig.defaults(), java.util.List.of());
+        try {
+            RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                    harness.snapshots, harness.status, harness.restore, harness.protection, harness.mode,
+                    new RestoreProgress(), () -> {
+                        java.util.List<String> warnings = new java.util.ArrayList<>();
+                        regen.replaceConfig(com.hizeric.battlegrounds.arena.ArenaConfigLoader.load(
+                                harness.settings.get(),
+                                harness.plugin.getConfig().getConfigurationSection("arena"), warnings));
+                    });
+            Files.writeString(harness.plugin.getDataFolder().toPath().resolve("config.yml"),
+                    "arena:\n  restore:\n    max-rounds: 9\n    blocks-per-tick: 8192\n");
+
+            assertTrue(service.reload());
+
+            // The supplier-backed live config (engine + protection) reflects the new values.
+            assertEquals(9, regen.config().maxRounds());
+            assertEquals(8192, regen.config().blocksPerTick());
+            assertEquals(8192, harness.settings.get().restoreBlocksPerTick());
+        } finally {
+            regen.shutdown();
+        }
     }
 
     @Test
@@ -280,6 +376,7 @@ class RoundServiceTest {
 
     @Test
     void redirectedDeployTeleportIsRefused() {
+        harness.player.getInventory().setItem(0, new ItemStack(Material.DIAMOND, 2));
         harness.server.getPluginManager().registerEvents(new Listener() {
             @EventHandler
             public void onTeleport(PlayerTeleportEvent event) {
@@ -291,6 +388,9 @@ class RoundServiceTest {
 
         assertFalse(harness.service.join(harness.player));
         assertFalse(harness.service.round().isParticipant(harness.player.getUniqueId()));
+        assertFalse(harness.sessions.hasPending(harness.player.getUniqueId()));
+        assertEquals(Material.DIAMOND, harness.player.getInventory().getItem(0).getType());
+        assertEquals(2, harness.player.getInventory().getItem(0).getAmount());
     }
 
     @Test
@@ -532,6 +632,58 @@ class RoundServiceTest {
 
         assertEquals(RoundState.LOCKED, service.round().state());
         assertTrue(harness.protection.isRestoreInProgress());
+    }
+
+    @Test
+    void verifiedRestoreMarksIntegrityClean() {
+        ArenaIntegrity integrity = new ArenaIntegrity(
+                tempDir.resolve("integrity"), java.util.logging.Logger.getLogger("test"));
+        ArenaStatus status = new ArenaStatus(harness.store, harness.snapshots, integrity);
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, status, harness.restore, harness.protection,
+                harness.mode, new RestoreProgress());
+        assertTrue(service.join(harness.player));
+        integrity.markDirty("default");
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+
+        service.tickRestore();
+
+        assertEquals(RoundState.IDLE, service.round().state());
+        assertFalse(integrity.needsRestore("default"));
+    }
+
+    @Test
+    void postRestoreReadinessFailureLeavesIntegrityNonClean() {
+        ArenaIntegrity integrity = new ArenaIntegrity(
+                tempDir.resolve("integrity"), java.util.logging.Logger.getLogger("test"));
+        integrity.markClean("default");
+        class ArmingStatus extends ArenaStatus {
+            boolean armed;
+
+            ArmingStatus() {
+                super(harness.store, harness.snapshots, integrity);
+            }
+
+            @Override
+            public ArenaReadiness refresh() {
+                if (armed) return ArenaReadiness.INVALID;
+                return super.refresh();
+            }
+        }
+        ArmingStatus status = new ArmingStatus();
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, status, harness.restore, harness.protection,
+                harness.mode, new RestoreProgress());
+        assertTrue(service.join(harness.player));
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+        status.armed = true;
+
+        service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, service.round().state());
+        assertTrue(integrity.needsRestore("default"));
     }
 
     @Test
@@ -835,5 +987,191 @@ class RoundServiceTest {
 
         assertEquals(RoundState.RESTORING, service.round().state());
         assertEquals(1, harness.restore.beginCount());
+    }
+
+    // -- Wave 4: integrity gate, lifecycle failures, elimination drops, exit teleports.
+
+    @Test
+    void dirtyArenaBlocksJoinAndStart() {
+        ArenaIntegrity integrity = new ArenaIntegrity(
+                tempDir.resolve("integrity"), java.util.logging.Logger.getLogger("test"));
+        integrity.markDirty("default");
+        ArenaStatus dirty = new ArenaStatus(harness.store, harness.snapshots, integrity);
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, dirty, harness.restore, harness.protection, harness.mode,
+                new RestoreProgress());
+
+        assertFalse(service.join(harness.player));
+        assertEquals(RoundState.IDLE, service.round().state());
+        assertFalse(service.startRound());
+        assertEquals(RoundState.IDLE, service.round().state());
+    }
+
+    @Test
+    void throwingModeOnClockTickEndsTheRoundOnceInsteadOfWedging() {
+        GameMode throwing = new GameMode() {
+            @Override
+            public String id() {
+                return "throwing-clock";
+            }
+
+            @Override
+            public boolean isRoundComplete(Round round) {
+                throw new IllegalStateException("clock boom");
+            }
+        };
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection, throwing,
+                new RestoreProgress());
+        assertTrue(service.join(harness.player));
+
+        CountingHandler logs = new CountingHandler();
+        harness.plugin.getLogger().addHandler(logs);
+        try {
+            service.tickClock();
+            service.tickClock();
+        } finally {
+            harness.plugin.getLogger().removeHandler(logs);
+        }
+
+        assertEquals(RoundState.RESTORING, service.round().state());
+        assertEquals(1, harness.restore.beginCount());
+        assertEquals(1, logs.count("clock tick failed"), "the failure is reported once, not per tick");
+    }
+
+    @Test
+    void throwingRoundEndCallbackLocksInsteadOfReopening() {
+        RoundService service = serviceWithThrowingRoundEnd();
+
+        assertTrue(service.join(harness.player));
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+        service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, service.round().state());
+    }
+
+    @Test
+    void retryAfterRoundEndFailureReopensWhenTheRestoreSucceeds() {
+        RoundService service = serviceWithThrowingRoundEnd();
+        assertTrue(service.join(harness.player));
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+        service.tickRestore();
+        assertEquals(RoundState.LOCKED, service.round().state());
+
+        assertTrue(service.retryRestore());
+        harness.restore.finish(false);
+        service.tickRestore();
+
+        assertEquals(RoundState.IDLE, service.round().state());
+    }
+
+    private RoundService serviceWithThrowingRoundEnd() {
+        GameMode throwing = new GameMode() {
+            @Override
+            public String id() {
+                return "throwing-end";
+            }
+
+            @Override
+            public void onRoundEnd(RoundResult result) {
+                throw new IllegalStateException("end boom");
+            }
+        };
+        return new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection, throwing,
+                new RestoreProgress());
+    }
+
+    @Test
+    void eliminatedParticipantDeathDropsNothing() {
+        GameMode eliminate = new GameMode() {
+            @Override
+            public String id() {
+                return "eliminate";
+            }
+
+            @Override
+            public EliminationDecision onElimination(Round round, EliminationContext context) {
+                return EliminationDecision.ELIMINATE;
+            }
+        };
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection, eliminate,
+                new RestoreProgress());
+        assertTrue(service.join(harness.player));
+        RoundListener listener = new RoundListener(service, harness.loadouts, harness.gui);
+        PlayerDeathEvent event = new PlayerDeathEvent(harness.player, null,
+                new ArrayList<>(List.of(new ItemStack(Material.IRON_SWORD))), 0,
+                Component.text("died"), false);
+
+        listener.onDeath(event);
+
+        assertTrue(event.getKeepInventory());
+        assertTrue(event.getDrops().isEmpty());
+        assertFalse(service.round().isParticipant(harness.player.getUniqueId()));
+    }
+
+    @Test
+    void failedJoinRollbackTeleportsOutsideTheFootprintEvenWhenHubIsInside() {
+        harness.settings.set(harness.settings.get()
+                .withHub(new Location(harness.world, 5, 65, 5)));
+        GameMode throwingJoin = new GameMode() {
+            @Override
+            public String id() {
+                return "throwing-join";
+            }
+
+            @Override
+            public void onJoin(Round round, org.bukkit.entity.Player player) {
+                throw new IllegalStateException("join boom");
+            }
+        };
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection, throwingJoin,
+                new RestoreProgress());
+
+        assertFalse(service.join(harness.player));
+
+        assertFalse(service.activeRegion().containsHorizontal(harness.player.getLocation()));
+    }
+
+    @Test
+    void leavingWhileMountedReleasesTheVehicleBeforeTeleport() {
+        assertTrue(harness.service.join(harness.player));
+        org.bukkit.entity.Boat boat = harness.world.spawn(
+                new Location(harness.world, 5, 65, 5), org.bukkit.entity.Boat.class);
+        assertTrue(boat.addPassenger(harness.player));
+        org.junit.jupiter.api.Assertions.assertNotNull(harness.player.getVehicle());
+
+        harness.service.leave(harness.player);
+
+        org.junit.jupiter.api.Assertions.assertNull(harness.player.getVehicle());
+        assertEquals("hub", harness.player.getWorld().getName());
+    }
+
+    private static final class CountingHandler extends Handler {
+        private final List<LogRecord> records = new ArrayList<>();
+
+        @Override
+        public void publish(LogRecord record) {
+            records.add(record);
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+        }
+
+        long count(String needle) {
+            return records.stream()
+                    .filter(record -> record.getMessage() != null
+                            && record.getMessage().contains(needle))
+                    .count();
+        }
     }
 }

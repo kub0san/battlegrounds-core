@@ -8,15 +8,15 @@ arena:
     ms-per-tick: 5
     blocks-per-tick: 256
     chunks-per-tick: 4
-    # Extended arena-engine tuning (added by the arena2 integration; all clamped).
-    # chunks-in-flight: 8
-    # scans-in-flight: 12
-    # worker-threads: 2
-    # max-rounds: 5
-    # max-chunk-retries: 3
-    # nms-section-threshold: 512
-    # full-final-verify: true
-    # strict-block-entities: false
+    # Extended arena-engine tuning (all clamped; applied on /bg reload while idle).
+    chunks-in-flight: 8        # chunk loads in flight during a restore (clamped 1-64)
+    scans-in-flight: 12        # chunk scans in flight during a restore (clamped 1-128)
+    worker-threads: 3          # restore worker threads (clamped 1-8; code default is CPU-derived, capped at 3)
+    max-rounds: 5              # restore verification rounds (clamped 1-20)
+    max-chunk-retries: 3       # retries per failed chunk load (clamped 0-10)
+    nms-section-threshold: 512 # section-size threshold for the NMS writer (clamped 1-4096); requires the NMS module, which is not present in this build, so it is inert
+    full-final-verify: true    # run a full final verification pass after writing
+    strict-block-entities: false # fail the restore on block-entity issues instead of only warning
 hub:
   world: world
   x: 0.5

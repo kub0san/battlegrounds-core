@@ -10,6 +10,7 @@ import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Projectile;
 import org.bukkit.event.Cancellable;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -130,10 +131,6 @@ public final class ArenaProtection implements Listener {
                 : snapshot::isSolidAt;
     }
 
-    public void clearPlayerPlaced() {
-        playerPlaced.clear();
-    }
-
     /**
      * Freezes arena mutations for the whole restore/verification window. Deliberately independent
      * of the protection toggle and the admin bypass. Main thread only.
@@ -205,7 +202,7 @@ public final class ArenaProtection implements Listener {
     }
 
     private static boolean bypass(Player player) {
-        return player.hasPermission("battlegrounds.admin");
+        return player != null && player.hasPermission("battlegrounds.admin");
     }
 
     private boolean isProtectedFurniture(Entity entity) {
@@ -421,7 +418,7 @@ public final class ArenaProtection implements Listener {
     public void onFurnitureDamage(EntityDamageEvent event) {
         if (!isProtectedFurniture(event.getEntity())) return;
         if (event instanceof EntityDamageByEntityEvent byEntity
-                && byEntity.getDamager() instanceof Player player && bypass(player)) {
+                && bypass(attackerOf(byEntity.getDamager()))) {
             return;
         }
         event.setCancelled(true);
@@ -431,10 +428,18 @@ public final class ArenaProtection implements Listener {
     public void onFurnitureBreak(HangingBreakEvent event) {
         if (!isProtectedFurniture(event.getEntity())) return;
         if (event instanceof HangingBreakByEntityEvent byEntity
-                && byEntity.getRemover() instanceof Player player && bypass(player)) {
+                && bypass(attackerOf(byEntity.getRemover()))) {
             return;
         }
         event.setCancelled(true);
+    }
+
+    /** The player behind a melee or projectile damager, or null for anything else. */
+    private static Player attackerOf(Entity damager) {
+        if (damager instanceof Player player) return player;
+        if (damager instanceof Projectile projectile
+                && projectile.getShooter() instanceof Player player) return player;
+        return null;
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)

@@ -75,14 +75,24 @@ public class ArenaStatus {
         return integrity.state(map.id());
     }
 
+    /** Records the active map's integrity marker; no-op without an integrity store. */
+    public void markIntegrity(ArenaIntegrity.State state) {
+        ArenaMap map = maps.activeMap();
+        if (integrity != null && map != null) integrity.mark(map.id(), state);
+    }
+
     /** Recomputes and caches readiness now. */
     public ArenaReadiness refresh() {
         ArenaMap map = maps.activeMap();
         if (map == null || map.region() == null) return unconfigured();
         ArenaRegion region = map.region();
-        cachedKey = key(map);
         World world = region.world();
-        if (world == null) return result(ArenaReadiness.INVALID, "arena world is not loaded");
+        if (world == null) {
+            // A not-yet-loaded world is temporary: caching INVALID would strand the arena until a reload.
+            cachedKey = null;
+            return result(ArenaReadiness.INVALID, "arena world is not loaded");
+        }
+        cachedKey = key(map);
 
         ArenaSnapshot snapshot;
         try {

@@ -1,6 +1,7 @@
 package com.hizeric.battlegrounds;
 
 import com.hizeric.battlegrounds.arena.ArenaConfig;
+import com.hizeric.battlegrounds.arena.ArenaConfigLoader;
 import com.hizeric.battlegrounds.arena.ArenaRegeneration;
 import com.hizeric.battlegrounds.arena.ArenaStatus;
 import com.hizeric.battlegrounds.command.BgCommand;
@@ -43,15 +44,9 @@ public final class BattlegroundsCore extends JavaPlugin {
         // Arena tuning: start from the live plugin settings (arena.* keys), then let the
         // optional `arena:` section override/add the newer knobs (in-flight limits, NMS
         // threshold, strict block entities...). Missing anything keeps the defaults.
-        PluginSettings live = settings.get();
-        ArenaConfig base = new ArenaConfig(
-                live.restoreMsPerTick(), live.restoreBlocksPerTick(), live.restoreChunksPerTick(),
-                ArenaConfig.defaults().chunksInFlight(), ArenaConfig.defaults().scansInFlight(),
-                ArenaConfig.defaults().workerThreads(), ArenaConfig.defaults().maxRounds(),
-                ArenaConfig.defaults().maxChunkRetries(), ArenaConfig.defaults().nmsSectionThreshold(),
-                live.protectionEnabled(), true, false);
+        // The same builder runs on /bg reload (idle only) and hot-swaps via ArenaRegeneration.
         List<String> warnings = new ArrayList<>();
-        ArenaConfig config = ArenaConfig.clamped(overlayArenaSection(base), warnings);
+        ArenaConfig config = loadArenaConfig(settings.get(), warnings);
         arena = ArenaRegeneration.start(this, new File(getDataFolder(), "battleground"), config, warnings);
         ArenaStatus arenaStatus = arena.status();
         arenaStatus.refresh();
@@ -66,7 +61,11 @@ public final class BattlegroundsCore extends JavaPlugin {
         FfaMode mode = new FfaMode(credits, loadouts, kits, market, sessions, settings::get, getLogger());
 
         rounds = new RoundService(this, settings, arena.store(), arena.snapshots(), arenaStatus,
-                arena.restore(), arena.protection(), mode, new RestoreProgress());
+                arena.restore(), arena.protection(), mode, new RestoreProgress(), () -> {
+            List<String> reloadWarnings = new ArrayList<>();
+            arena.replaceConfig(loadArenaConfig(settings.get(), reloadWarnings));
+            reloadWarnings.forEach(warning -> getLogger().warning("arena config: " + warning));
+        });
         market.bindRound(rounds::round);
 
         GuiService gui = new GuiService(this, rounds, credits, loadouts, market);
@@ -84,24 +83,8 @@ public final class BattlegroundsCore extends JavaPlugin {
         rounds.enable();
     }
 
-    /** Applies any keys present under the {@code arena:} config section over {@code base}. */
-    private ArenaConfig overlayArenaSection(ArenaConfig base) {
-        var section = getConfig().getConfigurationSection("arena");
-        if (section == null) return base;
-        ArenaConfig d = ArenaConfig.defaults();
-        return new ArenaConfig(
-                section.getInt("restore.ms-per-tick", base.msPerTick()),
-                section.getInt("restore.blocks-per-tick", base.blocksPerTick()),
-                section.getInt("restore.chunks-per-tick", base.chunksPerTick()),
-                section.getInt("restore.chunks-in-flight", base.chunksInFlight()),
-                section.getInt("restore.scans-in-flight", base.scansInFlight()),
-                section.getInt("restore.worker-threads", base.workerThreads()),
-                section.getInt("restore.max-rounds", base.maxRounds()),
-                section.getInt("restore.max-chunk-retries", base.maxChunkRetries()),
-                section.getInt("restore.nms-section-threshold", base.nmsSectionThreshold()),
-                section.getBoolean("protection.enabled", base.protectionEnabled()),
-                section.getBoolean("restore.full-final-verify", base.fullFinalVerify()),
-                section.getBoolean("restore.strict-block-entities", base.strictBlockEntities()));
+    private ArenaConfig loadArenaConfig(PluginSettings live, List<String> warnings) {
+        return ArenaConfigLoader.load(live, getConfig().getConfigurationSection("arena"), warnings);
     }
 
     @Override

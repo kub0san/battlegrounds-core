@@ -198,6 +198,30 @@ class ArenaProtectionTest {
     }
 
     @Test
+    void adminArrowBypassesFurnitureProtectionButPlayerArrowDoesNot() {
+        ArmorStand furniture = world.spawn(new Location(world, 3, 61, 3), ArmorStand.class);
+        EntitySweeper.markFurniture(furniture);
+
+        player.setOp(true);
+        org.bukkit.entity.Arrow adminArrow = world.spawn(new Location(world, 2, 61, 2),
+                org.bukkit.entity.Arrow.class);
+        adminArrow.setShooter(player);
+        var adminHit = new org.bukkit.event.entity.EntityDamageByEntityEvent(adminArrow, furniture,
+                org.bukkit.event.entity.EntityDamageEvent.DamageCause.PROJECTILE, 1.0);
+        server.getPluginManager().callEvent(adminHit);
+        assertFalse(adminHit.isCancelled());
+
+        player.setOp(false);
+        org.bukkit.entity.Arrow playerArrow = world.spawn(new Location(world, 2, 61, 2),
+                org.bukkit.entity.Arrow.class);
+        playerArrow.setShooter(player);
+        var playerHit = new org.bukkit.event.entity.EntityDamageByEntityEvent(playerArrow, furniture,
+                org.bukkit.event.entity.EntityDamageEvent.DamageCause.PROJECTILE, 1.0);
+        server.getPluginManager().callEvent(playerHit);
+        assertTrue(playerHit.isCancelled());
+    }
+
+    @Test
     void sweepRemovesLooseEntitiesButKeepsPlayersAndTaggedFurniture() {
         Zombie zombie = world.spawn(new Location(world, 2, 61, 2), Zombie.class);
         ArmorStand furniture = world.spawn(new Location(world, 3, 61, 3), ArmorStand.class);

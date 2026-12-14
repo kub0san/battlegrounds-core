@@ -1,6 +1,7 @@
 package com.hizeric.battlegrounds.command;
 
 import com.hizeric.battlegrounds.arena.ArenaCaptureService;
+import com.hizeric.battlegrounds.arena.ArenaMapIds;
 import com.hizeric.battlegrounds.arena.ArenaProtection;
 import com.hizeric.battlegrounds.arena.ArenaReadiness;
 import com.hizeric.battlegrounds.arena.ArenaRegeneration;
@@ -19,7 +20,6 @@ import com.hizeric.battlegrounds.round.EndReason;
 import com.hizeric.battlegrounds.round.RoundService;
 import com.hizeric.battlegrounds.round.RoundState;
 import io.papermc.paper.command.brigadier.BasicCommand;
-import com.hizeric.battlegrounds.util.MapIds;
 import io.papermc.paper.command.brigadier.CommandSourceStack;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -38,13 +38,18 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
-import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -249,7 +254,9 @@ public final class BgCommand implements BasicCommand, Listener {
             msg(sender, "<red>Maps can only be switched while idle.");
             return;
         }
-        if (!arenaStore.switchTo(args[1])) {
+        boolean switched = arenaStore.switchTo(args[1]);
+        clearSelection(sender);
+        if (!switched) {
             msg(sender, "<red>Unknown map or the arena file could not be saved: " + args[1]);
             return;
         }
@@ -260,8 +267,14 @@ public final class BgCommand implements BasicCommand, Listener {
     private void capture(CommandSender sender) {
         if (!requireAdmin(sender)) return;
         RoundState state = rounds.round().state();
-        if (state != RoundState.IDLE && state != RoundState.LOCKED) {
-            msg(sender, "<red>Capture is only allowed while idle or locked.");
+        if (state != RoundState.IDLE) {
+            if (state == RoundState.LOCKED) {
+                msg(sender, "<red>The arena is locked (unverified): a plain capture would replace the "
+                        + "baseline with a half-restored world. Use <white>/bg arena capture stage force<red> "
+                        + "then <white>confirm<red> to recover deliberately.");
+            } else {
+                msg(sender, "<red>Capture is only allowed while idle.");
+            }
             return;
         }
         ArenaRegion region = arenaStore.region();
@@ -283,10 +296,8 @@ public final class BgCommand implements BasicCommand, Listener {
                 msg(sender, "<yellow>Captured, but the snapshot does not validate (" + captured.readiness()
                         + "); protection was left unchanged.");
             }
-            if (rounds.round().state() == RoundState.LOCKED) {
-                msg(sender, "<yellow>Run /bg restore to reconcile the arena.");
-            }
-        } catch (IOException e) {
+        } catch (IOException | IllegalStateException e) {
+            // IllegalStateException: palette overflow (>65535 states) in the snapshot store.
             msg(sender, "<red>Capture failed: " + e.getMessage());
         }
     }
@@ -349,10 +360,15 @@ public final class BgCommand implements BasicCommand, Listener {
                     }
                 }
                 case "confirm" -> {
+                    if (state != RoundState.IDLE && state != RoundState.LOCKED) {
+                        msg(sender, "<red>Confirming a staged capture is only allowed while idle or locked.");
+                        return;
+                    }
                     arena.confirmCapture(mapId);
                     msg(sender, "<green>Staged capture promoted for '<white>" + mapId + "<green>'.");
                 }
                 case "cancel" -> {
+                    // Cancel stays ungated: discarding a staged capture is harmless mid-round.
                     arena.cancelCapture(mapId);
                     msg(sender, "<green>Staged capture discarded for '<white>" + mapId + "<green>'.");
                 }
@@ -369,6 +385,7 @@ public final class BgCommand implements BasicCommand, Listener {
         // Capture loads every arena chunk; tag furniture afterwards so entities in chunks
         // that were unloaded at command time are visible.
         ArenaSnapshot captured = snapshotStore.capture(arenaStore.activeMapId(), region);
+        snapshotStore.preload(arenaStore.activeMapId()); // the save dropped the cached decode
         EntitySweeper.tagFurniture(region);
         EntitySweeper.sweep(region);
         arenaStatus.invalidate();
@@ -392,9 +409,9 @@ public final class BgCommand implements BasicCommand, Listener {
             msg(sender, "<yellow>Usage: /bg map set [name]");
             return;
         }
-        String name = args.length == 3 ? MapIds.normalize(args[2]) : MapIds.DEFAULT_MAP_ID;
-        if (!MapIds.isValid(name)) {
-            msg(sender, "<red>Invalid map name '<white>" + args[2] + "<red>' (lowercase letters, digits, . _ -).");
+        String name = args.length == 3 ? ArenaMapIds.normalize(args[2]) : ArenaMapIds.DEFAULT_MAP_ID;
+        if (!ArenaMapIds.isValid(name)) {
+            msg(sender, "<red>Invalid map name '<white>" + args[2] + "<red>' (1-32 chars: lowercase letters, digits, _ -).");
             return;
         }
         if (arenaStore.mapIds().contains(name)) {
@@ -444,11 +461,11 @@ public final class BgCommand implements BasicCommand, Listener {
             return;
         }
         if (!arenaStore.setRegion(name, a.world(), a.position(), b.position())) {
+            clearSelection(player);
             msg(sender, "<red>Could not save arena.yml; map '<white>" + name + "<red>' was not created.");
             return;
         }
-        pos1.remove(player.getUniqueId());
-        pos2.remove(player.getUniqueId());
+        clearSelection(player);
         if (!arenaStore.switchTo(name)) {
             msg(sender, "<yellow>Map '<white>" + name + "<yellow>' created but could not be made active; run <white>/bg map "
                     + name + "<yellow>.");
@@ -457,7 +474,7 @@ public final class BgCommand implements BasicCommand, Listener {
         rounds.reload();
         try {
             captureActiveSnapshot();
-        } catch (IOException e) {
+        } catch (IOException | IllegalStateException e) {
             msg(sender, "<yellow>Map '<white>" + name + "<yellow>' created and active, but capture failed: "
                     + e.getMessage() + " - retry with <white>/bg map capture<yellow>.");
             return;
@@ -488,16 +505,15 @@ public final class BgCommand implements BasicCommand, Listener {
 
     @EventHandler(priority = EventPriority.HIGH)
     public void onWandInteract(PlayerInteractEvent event) {
-        if (event.getHand() != EquipmentSlot.HAND || !isWand(event.getItem())) return;
+        // event.getItem() is the stack in the hand that fired this event, so each hand is
+        // handled once and a non-admin keeps the normal interaction.
+        if (!isWand(event.getItem())) return;
         if (event.getClickedBlock() == null) return;
+        Player player = event.getPlayer();
+        if (!player.hasPermission("battlegrounds.admin")) return;
         event.setCancelled(true);
         event.setUseItemInHand(Event.Result.DENY);
         event.setUseInteractedBlock(Event.Result.DENY);
-        Player player = event.getPlayer();
-        if (!player.hasPermission("battlegrounds.admin")) {
-            msg(player, "<red>You lack permission.");
-            return;
-        }
         var block = event.getClickedBlock();
         BlockPosition position = new BlockPosition(block.getX(), block.getY(), block.getZ());
         if (event.getAction() == Action.LEFT_CLICK_BLOCK) {
@@ -507,9 +523,26 @@ public final class BgCommand implements BasicCommand, Listener {
         }
     }
 
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        UUID id = event.getPlayer().getUniqueId();
+        pos1.remove(id);
+        pos2.remove(id);
+    }
+
+    private void clearSelection(CommandSender sender) {
+        if (sender instanceof Player player) {
+            pos1.remove(player.getUniqueId());
+            pos2.remove(player.getUniqueId());
+        }
+    }
+
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onWandBreak(BlockBreakEvent event) {
-        if (isWand(event.getPlayer().getInventory().getItemInMainHand())) event.setCancelled(true);
+        var inventory = event.getPlayer().getInventory();
+        if (isWand(inventory.getItemInMainHand()) || isWand(inventory.getItemInOffHand())) {
+            event.setCancelled(true);
+        }
     }
 
     private boolean isWand(ItemStack item) {
@@ -599,8 +632,14 @@ public final class BgCommand implements BasicCommand, Listener {
         config.set("hub.yaw", (double) at.getYaw());
         config.set("hub.pitch", (double) at.getPitch());
         try {
-            config.save(new java.io.File(plugin.getDataFolder(), "config.yml"));
-        } catch (IOException e) {
+            // Text-edit only the hub keys (comments/doc elsewhere survive) and swap the file
+            // atomically, so a failed write leaves the original config.yml intact.
+            Path file = plugin.getDataFolder().toPath().resolve("config.yml");
+            String original = Files.isRegularFile(file) ? Files.readString(file) : null;
+            String edited = original == null ? hubSection(at) : editHubText(original, at);
+            new org.bukkit.configuration.file.YamlConfiguration().loadFromString(edited);
+            saveAtomically(file, edited);
+        } catch (IOException | org.bukkit.configuration.InvalidConfigurationException e) {
             // Persist-or-revert: memory must never claim a hub that did not reach disk.
             config.set("hub.world", prevWorld);
             config.set("hub.x", prevX);
@@ -613,6 +652,78 @@ public final class BgCommand implements BasicCommand, Listener {
         }
         settings.set(PluginSettings.from(config, plugin.getLogger()));
         msg(sender, "<green>Hub point saved.");
+    }
+
+    /** Temp file in the same folder + atomic move (ArenaStore pattern); original untouched on failure. */
+    static void saveAtomically(Path file, String content) throws IOException {
+        Path dir = file.toAbsolutePath().getParent();
+        Files.createDirectories(dir);
+        Path temp = Files.createTempFile(dir, file.getFileName().toString() + "-", ".tmp");
+        try {
+            Files.writeString(temp, content);
+            try {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+            temp = null;
+        } finally {
+            if (temp != null) Files.deleteIfExists(temp);
+        }
+    }
+
+    private static Map<String, String> hubValues(Location at) {
+        Map<String, String> values = new LinkedHashMap<>();
+        String world = at.getWorld() == null ? "" : at.getWorld().getName();
+        values.put("world", world.matches("[A-Za-z0-9._-]+") ? world
+                : "\"" + world.replace("\\", "\\\\").replace("\"", "\\\"") + "\"");
+        values.put("x", Double.toString(at.getX()));
+        values.put("y", Double.toString(at.getY()));
+        values.put("z", Double.toString(at.getZ()));
+        values.put("yaw", Double.toString(at.getYaw()));
+        values.put("pitch", Double.toString(at.getPitch()));
+        return values;
+    }
+
+    private static String hubSection(Location at) {
+        StringBuilder sb = new StringBuilder("hub:\n");
+        hubValues(at).forEach((k, v) -> sb.append("  ").append(k).append(": ").append(v).append("\n"));
+        return sb.toString();
+    }
+
+    /** Rewrites only the hub block's values in the config text, preserving comments and other keys. */
+    static String editHubText(String original, Location at) {
+        Map<String, String> values = hubValues(at);
+        List<String> lines = new ArrayList<>();
+        for (String line : original.split("\n", -1)) {
+            lines.add(line.endsWith("\r") ? line.substring(0, line.length() - 1) : line);
+        }
+        int hubIdx = -1;
+        for (int i = 0; i < lines.size(); i++) {
+            if (lines.get(i).matches("hub:\\s*(#.*)?")) { hubIdx = i; break; }
+        }
+        if (hubIdx < 0) {
+            String sep = original.isEmpty() || original.endsWith("\n") ? "" : "\n";
+            return original + sep + hubSection(at);
+        }
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        int end = lines.size();
+        for (int i = hubIdx + 1; i < lines.size(); i++) {
+            String line = lines.get(i);
+            if (!line.isBlank() && !line.startsWith("#") && !Character.isWhitespace(line.charAt(0))) { end = i; break; }
+            var m = java.util.regex.Pattern.compile("^(\\s+)(world|x|y|z|yaw|pitch):\\s*(.*)$").matcher(line);
+            if (m.matches()) {
+                String rest = m.group(3);
+                int hash = rest.indexOf(" #");
+                String comment = hash >= 0 ? rest.substring(hash) : "";
+                lines.set(i, m.group(1) + m.group(2) + ": " + values.get(m.group(2)) + comment);
+                seen.add(m.group(2));
+            }
+        }
+        List<String> missing = new ArrayList<>();
+        values.forEach((k, v) -> { if (!seen.contains(k)) missing.add("  " + k + ": " + v); });
+        lines.addAll(end, missing);
+        return String.join("\n", lines);
     }
 
     private void reload(CommandSender sender) {

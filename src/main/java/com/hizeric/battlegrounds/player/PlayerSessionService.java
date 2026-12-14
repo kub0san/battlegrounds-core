@@ -1,6 +1,6 @@
 package com.hizeric.battlegrounds.player;
 
-import org.bukkit.Bukkit;
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import org.bukkit.GameMode;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
@@ -32,11 +32,13 @@ import java.util.logging.Logger;
  * per-property scope) so round kits/loadouts can never destroy it.
  *
  * <p>Durability contract (spec §7): capture writes a versioned, checksummed snapshot to a temp
- * file, forces it, and atomically renames it into place *before* any kit is granted; a failed
+ * file, forces it, best-effort forces the directory, and atomically renames it into place
+ * *before* any kit is granted; a failed
  * persist reports {@link CaptureResult#PERSIST_FAILED} and retains nothing. Restore applies the
  * snapshot, calls {@link Player#saveData()} so the restored state is in the player's `.dat`
- * file, and only then consumes (deletes/tombstones) the recovery copy — a crash before that
- * point leaves a valid `PENDING` snapshot for the recovery gate, a crash after it leaves the
+ * file, and only then consumes the recovery copy (durable consumed marker first, then delete)
+ * — a crash before that point leaves a valid `PENDING` snapshot for the recovery gate, a crash
+ * after it leaves the
  * original state durable. Corrupt/incompatible snapshots are retained, block recapture, and are
  * never partially applied. Main-thread only.</p>
  */
@@ -65,6 +67,13 @@ public final class PlayerSessionService {
 
     /** v4 adds absorption and total experience; v2/v3 files still decode with defaults. */
     private static final int FORMAT_VERSION = 4;
+
+    /**
+     * Refuse a recovery file larger than this before any YAML is parsed. A legitimate snapshot is
+     * 42 base64-encoded item stacks (nested containers included), which stays orders of magnitude
+     * below this; anything near it is corrupt or hostile and must not OOM the startup scan.
+     */
+    static final long MAX_SNAPSHOT_FILE_BYTES = 16L * 1024L * 1024L;
 
     private record Snapshot(ItemStack[] storage, ItemStack[] armor, ItemStack offhand,
                             ItemStack cursor, java.util.List<org.bukkit.potion.PotionEffect> effects,
@@ -116,6 +125,23 @@ public final class PlayerSessionService {
                     + "restart the plugin after fixing the snapshot directory (" + directory + ")");
             return CaptureResult.BLOCKED_UNREADABLE;
         }
+        // A consumed marker left by an undeletable snapshot file must not survive into this new
+        // capture: startup would read the fresh file as consume-only and lose its protection.
+        Path marker = markerFor(uuid);
+        if (Files.exists(marker)) {
+            try {
+                Files.deleteIfExists(marker);
+            } catch (IOException exception) {
+                logger.log(Level.SEVERE, "Could not remove stale consumed marker for " + uuid
+                        + "; refusing to capture over it", exception);
+                return CaptureResult.PERSIST_FAILED;
+            }
+            if (Files.exists(marker)) {
+                logger.log(Level.SEVERE, "Stale consumed marker for " + uuid
+                        + " could not be removed; refusing to capture over it");
+                return CaptureResult.PERSIST_FAILED;
+            }
+        }
         Snapshot snapshot = captureOf(player);
         try {
             persist(uuid, snapshot);
@@ -140,6 +166,29 @@ public final class PlayerSessionService {
 
     public synchronized boolean hasPending(UUID playerId) {
         return playerId != null && (snapshots.containsKey(playerId) || blocked.contains(playerId));
+    }
+
+    /**
+     * Discards the pending snapshot for a player whose join failed after capture but before any
+     * kit was granted: the live inventory is still the captured originals, so nothing is applied
+     * and the recovery copy is consumed (marker first, then delete) so a restart cannot resurrect
+     * it over newer inventory. Returns false when nothing was discarded, or when consumption
+     * failed and the snapshot was kept pending instead.
+     */
+    public synchronized boolean discardPending(UUID playerId) {
+        if (playerId == null) return false;
+        Snapshot snapshot = snapshots.get(playerId);
+        if (snapshot == null) return false;
+        snapshots.remove(playerId);
+        applied.remove(playerId);
+        appliedWhileDead.remove(playerId);
+        if (!consumeFile(playerId)) {
+            snapshots.put(playerId, snapshot);
+            logger.log(Level.SEVERE, "Could not discard pending snapshot for " + playerId
+                    + "; it was kept pending rather than risking a stale restore");
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -222,18 +271,6 @@ public final class PlayerSessionService {
         return recoveryScanComplete;
     }
 
-    /** Restores every currently online player who has a preserved snapshot (shutdown path). */
-    public synchronized void restoreAllOnline() {
-        for (UUID uuid : Set.copyOf(snapshots.keySet())) {
-            Player player = Bukkit.getPlayer(uuid);
-            if (player != null) restore(player);
-        }
-    }
-
-    public synchronized int pendingCount() {
-        return snapshots.size();
-    }
-
     // ------------------------------------------------------------------ capture / apply
 
     private Snapshot captureOf(Player player) {
@@ -311,6 +348,29 @@ public final class PlayerSessionService {
 
     // ------------------------------------------------------------------ persistence
 
+    /** Deletes an already-applied snapshot on sight; a failed delete is logged and skipped. */
+    private void consumeOnly(Path file, UUID uuid) {
+        boolean deleted;
+        try {
+            deleted = Files.deleteIfExists(file);
+        } catch (IOException exception) {
+            logger.log(Level.WARNING, "Could not delete consumed snapshot " + file
+                    + "; it will never be applied and deletion is retried on the next startup", exception);
+            return;
+        }
+        if (!deleted && Files.exists(file)) {
+            logger.log(Level.WARNING, "Consumed snapshot " + file
+                    + " could not be deleted; it will never be applied and deletion is retried "
+                    + "on the next startup");
+            return;
+        }
+        try {
+            Files.deleteIfExists(markerFor(uuid));
+        } catch (IOException ignored) {
+            // Orphan-marker cleanup on the next startup handles it.
+        }
+    }
+
     private void loadPending() {
         if (directory == null) {
             recoveryScanComplete = false;
@@ -338,20 +398,53 @@ public final class PlayerSessionService {
                 } catch (RuntimeException ignored) {
                     continue;
                 }
+                // A durable consumed marker (or a legacy consumed tombstone) means the snapshot
+                // was already applied and saved before a crash/restart: consume-only, never load
+                // it as pending, and never let one undeletable file abort the whole scan.
+                if (Files.exists(markerFor(uuid))) {
+                    consumeOnly(file, uuid);
+                    continue;
+                }
                 try {
+                    long size = Files.size(file);
+                    if (size > MAX_SNAPSHOT_FILE_BYTES) {
+                        blocked.add(uuid);
+                        logger.log(Level.SEVERE, "Preserved player snapshot " + file
+                                + " is too large (" + size + " bytes, max "
+                                + MAX_SNAPSHOT_FILE_BYTES + "); blocked for manual recovery "
+                                + "without loading it");
+                        continue;
+                    }
                     YamlConfiguration loaded = YamlConfiguration.loadConfiguration(file.toFile());
                     if (loaded.getBoolean("consumed", false)) {
-                        Files.deleteIfExists(file);
+                        consumeOnly(file, uuid);
                         continue;
                     }
                     snapshots.put(uuid, decode(loaded, uuid));
-                } catch (RuntimeException exception) {
+                } catch (IOException | RuntimeException exception) {
                     blocked.add(uuid);
                     logger.log(Level.SEVERE, "Preserved player snapshot " + file
                             + " cannot be read (corrupt, incomplete, or incompatible version); "
                             + "the file was kept for manual recovery and joins for this player "
                             + "are blocked until it is resolved", exception);
                 }
+            }
+            // Orphan markers (snapshot file already gone) carry no state: drop them best-effort.
+            try (var markers = Files.list(directory)) {
+                for (Path marker : markers.filter(p -> p.getFileName().toString().endsWith(".yml.consumed")).toList()) {
+                    String name = marker.getFileName().toString();
+                    String base = name.substring(0, name.length() - ".yml.consumed".length());
+                    if (!Files.exists(directory.resolve(base + ".yml"))) {
+                        try {
+                            Files.deleteIfExists(marker);
+                        } catch (IOException exception) {
+                            logger.log(Level.WARNING, "Could not delete orphan consumed marker "
+                                    + marker + "; it will be retried on the next startup", exception);
+                        }
+                    }
+                }
+            } catch (IOException | RuntimeException exception) {
+                logger.log(Level.WARNING, "Could not clean orphan consumed markers in " + directory, exception);
             }
         } catch (IOException | RuntimeException exception) {
             // Fail closed: without a complete scan, a later capture could overwrite a snapshot
@@ -408,6 +501,7 @@ public final class PlayerSessionService {
         } catch (AtomicMoveNotSupportedException unsupported) {
             Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
         }
+        ArenaSnapshotStore.syncDirectory(directory);
     }
 
     private static void forceFile(Path file) throws IOException {
@@ -609,50 +703,66 @@ public final class PlayerSessionService {
         return directory.resolve(uuid + ".yml");
     }
 
+    private Path markerFor(UUID uuid) {
+        return directory.resolve(uuid + ".yml.consumed");
+    }
+
     /**
-     * Consumes the recovery copy of an already-applied snapshot. Deletes the file when possible;
-     * otherwise atomically replaces it with a consumed tombstone (startup deletes tombstones
-     * unread) and removes that. Only when both fail is the snapshot left pending.
+     * Consumes the recovery copy of an already-applied snapshot. The durable consumed marker is
+     * persisted FIRST (a separate file, so a locked snapshot file cannot defeat it) and only then
+     * is the snapshot file deleted; if the delete fails the marker stays and startup treats the
+     * snapshot as consume-only. When the marker itself cannot be persisted this fails loud and
+     * leaves the snapshot pending rather than relying on in-memory state across a restart.
      *
      * @return true when the recovery copy can never be applied again
      */
     private boolean consumeFile(UUID uuid) {
+        if (!writeConsumedMarker(uuid)) return false;
         Path dest = fileFor(uuid);
         try {
-            if (Files.deleteIfExists(dest)) return true;
-        } catch (IOException ignored) {
-            // fall through to the tombstone
+            if (Files.deleteIfExists(dest) || !Files.exists(dest)) {
+                try {
+                    Files.deleteIfExists(markerFor(uuid));
+                } catch (IOException ignored) {
+                    // Orphan-marker cleanup on the next startup handles it.
+                }
+            }
+            // Snapshot file still there (locked): keep the marker; startup deletes consume-only.
+        } catch (IOException exception) {
+            logger.log(Level.WARNING, "Could not delete consumed snapshot " + dest
+                    + "; the durable consumed marker keeps it from ever being re-applied", exception);
         }
+        return true;
+    }
+
+    private boolean writeConsumedMarker(UUID uuid) {
         try {
             Files.createDirectories(directory);
-            YamlConfiguration tombstone = new YamlConfiguration();
-            tombstone.set("consumed", true);
-            Path tmp = directory.resolve(uuid + ".yml.tombstone.tmp");
+            YamlConfiguration marker = new YamlConfiguration();
+            marker.set("consumed", true);
+            marker.set("player", uuid.toString());
+            Path tmp = directory.resolve(uuid + ".yml.consumed.tmp");
             try (OutputStream out = Files.newOutputStream(tmp,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
                     StandardOpenOption.WRITE)) {
-                out.write(tombstone.saveToString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.write(marker.saveToString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 out.flush();
             }
             forceFile(tmp);
+            Path dest = markerFor(uuid);
             try {
                 Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException unsupported) {
                 Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
             }
+            ArenaSnapshotStore.syncDirectory(directory);
+            return true;
         } catch (IOException | RuntimeException exception) {
-            logger.log(Level.SEVERE, "Restored " + uuid + " but could not delete or tombstone its "
-                    + "snapshot file in " + directory + "; it stays pending and must be removed by hand: "
-                    + dest.toFile(), exception);
+            logger.log(Level.SEVERE, "Could not persist the consumed marker for " + uuid + " in "
+                    + directory + "; its snapshot stays pending and must be removed by hand: "
+                    + fileFor(uuid).toFile(), exception);
             return false;
         }
-        // The tombstone is durable: even if removing it fails now, startup deletes it unread.
-        try {
-            Files.deleteIfExists(dest);
-        } catch (IOException ignored) {
-            // self-healed on the next startup scan
-        }
-        return true;
     }
 
     private static ItemStack copy(ItemStack stack) {

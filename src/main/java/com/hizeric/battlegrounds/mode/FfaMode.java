@@ -106,6 +106,13 @@ public final class FfaMode implements GameMode {
     }
 
     @Override
+    public void discardJoinCapture(Player player) {
+        // The join never reached the roster, so the round kit was never granted over the live
+        // inventory: the capture just made in canJoin is discarded, never applied.
+        sessions.discardPending(player.getUniqueId());
+    }
+
+    @Override
     public void onRoundStart(Round round) {
         clearRoundState();
     }

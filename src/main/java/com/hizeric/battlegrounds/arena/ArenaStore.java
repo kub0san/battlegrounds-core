@@ -1,5 +1,6 @@
 package com.hizeric.battlegrounds.arena;
 
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -10,10 +11,12 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.logging.Level;
 
@@ -128,6 +131,9 @@ public final class ArenaStore {
             Files.createDirectories(folder.toPath());
             temp = Files.createTempFile(folder.toPath(), "arena.yml-", ".tmp");
             root.save(temp.toFile());
+            try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
+                channel.force(true);
+            }
             if (file.isFile()) {
                 try {
                     Files.copy(file.toPath(), new File(folder, "arena.yml.bak").toPath(),
@@ -143,6 +149,7 @@ public final class ArenaStore {
                 Files.move(temp, file.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
             temp = null;
+            ArenaSnapshotStore.syncDirectory(folder.toPath());
             return true;
         } catch (IOException | RuntimeException e) {
             plugin.getLogger().log(Level.SEVERE, "Could not save battleground/arena.yml!", e);

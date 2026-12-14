@@ -40,7 +40,13 @@ public final class MarketService {
         UNKNOWN_OFFER,
         LIMIT_REACHED,
         UNAFFORDABLE,
-        NO_SPACE
+        NO_SPACE,
+        /**
+         * Economics committed (charged exactly once, authoritative state complete) but the
+         * live projection failed: the player has paid and owns the item, it just is not in
+         * their inventory until the next loadout apply. Never reported as SUCCESS.
+         */
+        FAILURE_TO_APPLY
     }
 
     private final Plugin plugin;
@@ -131,10 +137,15 @@ public final class MarketService {
         loadouts.replaceState(uuid, proposed);
         if (offer.kind() == MarketOffer.Kind.ITEM) {
             if (!loadouts.applyTo(player)) {
-                // fits() was validated on the same composition; a failure here means a partial
-                // projection. Reapply is best effort; the authoritative state stays complete.
+                // Economics stay committed (no refund/re-charge): the purchase is owned and
+                // lands on the next apply. Tell the player honestly instead of SUCCESS.
                 plugin.getLogger().warning("Purchased loadout for " + uuid
                         + " could not be fully projected into the inventory");
+                player.sendMessage(net.kyori.adventure.text.Component.text(
+                        "Purchase charged, but it could not be placed in your inventory yet"
+                                + " — it will appear when your loadout is next applied.",
+                        net.kyori.adventure.text.format.NamedTextColor.YELLOW));
+                return PurchaseResult.FAILURE_TO_APPLY;
             }
         } else {
             applyUpgrades(player, catalog);

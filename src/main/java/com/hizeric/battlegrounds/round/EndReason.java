@@ -7,5 +7,7 @@ public enum EndReason {
     /** An admin ended it. */
     ADMIN,
     /** The active game mode reported its victory/completion condition. */
-    MODE
+    MODE,
+    /** The round was ended because clock-tick handling failed. */
+    ERROR
 }

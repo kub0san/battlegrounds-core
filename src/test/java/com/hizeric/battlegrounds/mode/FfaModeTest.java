@@ -191,12 +191,12 @@ class FfaModeTest {
         assertEquals(0, harness.mode.kills(killer.getUniqueId()));
     }
 
-    /** Makes the recovery file impossible to delete or tombstone (non-empty directory). */
+    /** Makes consumption impossible: the durable consumed marker cannot be persisted. */
     private void blockSnapshotConsumption(PlayerMock player) throws Exception {
-        Path file = tempDir.resolve("player-snapshots").resolve(player.getUniqueId() + ".yml");
-        Files.deleteIfExists(file);
-        Files.createDirectory(file);
-        Files.writeString(file.resolve("keep.txt"), "x");
+        Path marker = tempDir.resolve("player-snapshots")
+                .resolve(player.getUniqueId() + ".yml.consumed");
+        Files.createDirectory(marker);
+        Files.writeString(marker.resolve("keep.txt"), "x");
     }
 
     @Test
@@ -222,6 +222,19 @@ class FfaModeTest {
 
         assertFalse(killer.isOnline());
         assertTrue(harness.sessions.hasPending(killer.getUniqueId()));
+    }
+
+    @Test
+    void disableRestoresEveryOnlineCapturedPlayer() {
+        PlayerMock late = harness.server.addPlayer();
+        late.getInventory().setItem(0, new ItemStack(Material.EMERALD));
+        harness.service.join(late);
+        assertEquals(Material.IRON_SWORD, late.getInventory().getItem(0).getType());
+
+        harness.mode.onDisable();
+
+        assertEquals(Material.EMERALD, late.getInventory().getItem(0).getType());
+        assertFalse(harness.sessions.hasSnapshot(late.getUniqueId()));
     }
 
     @Test

@@ -54,15 +54,6 @@ public final class BlockEntityRegistry {
         return null;
     }
 
-    /** True when at least one handler would capture this state. */
-    public boolean handles(BlockState state) {
-        if (state == null) return false;
-        for (BlockEntityHandler handler : handlers) {
-            if (handler.supports(state)) return true;
-        }
-        return false;
-    }
-
     /** Serialized payload for the state, or {@code null} when no handler supports it. */
     public byte[] capture(BlockState state) throws IOException {
         List<BlockEntityHandler> active = state == null ? List.of() : supporting(state);
@@ -129,7 +120,7 @@ public final class BlockEntityRegistry {
      * and the following bytes are printable ASCII.
      */
     private static boolean isLegacy(byte[] payload) {
-        if (payload == null || payload.length < 3) return false;
+        if (payload == null || payload.length < 4) return false; // the segment count is 4 bytes
         int count = ((payload[0] & 0xFF) << 24) | ((payload[1] & 0xFF) << 16)
                 | ((payload[2] & 0xFF) << 8) | (payload[3] & 0xFF);
         if (count >= 1 && count <= 16) return false; // segmented

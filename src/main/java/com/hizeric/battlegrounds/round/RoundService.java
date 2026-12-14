@@ -2,6 +2,7 @@ package com.hizeric.battlegrounds.round;
 
 import com.hizeric.battlegrounds.arena.ArenaMap;
 import com.hizeric.battlegrounds.arena.ArenaEvacuation;
+import com.hizeric.battlegrounds.arena.ArenaIntegrity;
 import com.hizeric.battlegrounds.arena.ArenaProtection;
 import com.hizeric.battlegrounds.arena.ArenaReadiness;
 import com.hizeric.battlegrounds.arena.ArenaRegion;
@@ -49,19 +50,41 @@ public final class RoundService {
     private final ArenaProtection protection;
     private final GameMode mode;
     private final RestoreProgress progress;
+    private final Runnable arenaConfigReload;
     private final Round round = new Round(new RoundClock());
     private final Map<UUID, Location> respawnTargets = new HashMap<>();
     /** Players being teleported into the arena by this plugin; the boundary guard exempts them. */
     private final java.util.Set<UUID> pendingTeleports = new java.util.HashSet<>();
 
+    /**
+     * No-progress watchdog bound: 60s at 20 TPS. Generous vs. the engine retry backoff (128 ticks
+     * at the default 3 retries) and vs. the time for a healthy restore to move progressPercent by
+     * 1%, so a legitimately slow large restore does not false-trigger; a hung load/scan future
+     * (progress frozen forever) eventually trips it.
+     */
+    static final int RESTORE_NO_PROGRESS_TIMEOUT_TICKS = 1200;
+
     private BukkitTask clockTask;
     private BukkitTask restoreTask;
     private boolean warned;
+    /** Set when onRoundEnd failed: the restore still runs (evacuate/reconcile) but must lock, not reopen. */
+    private boolean lockOnRestoreComplete;
+    private int restoreLastProgress = -1;
+    private int restoreTicksSinceProgress;
 
     public RoundService(JavaPlugin plugin, SettingsHolder settings, ArenaStore arenaStore,
                         ArenaSnapshotStore snapshotStore, ArenaStatus arenaStatus,
                         RestoreHandle restore, ArenaProtection protection, GameMode mode,
                         RestoreProgress progress) {
+        this(plugin, settings, arenaStore, snapshotStore, arenaStatus, restore, protection, mode,
+                progress, () -> { });
+    }
+
+    /** @param arenaConfigReload re-reads the arena engine/protection config on {@link #reload()} */
+    public RoundService(JavaPlugin plugin, SettingsHolder settings, ArenaStore arenaStore,
+                        ArenaSnapshotStore snapshotStore, ArenaStatus arenaStatus,
+                        RestoreHandle restore, ArenaProtection protection, GameMode mode,
+                        RestoreProgress progress, Runnable arenaConfigReload) {
         this.plugin = plugin;
         this.settings = settings;
         this.arenaStore = arenaStore;
@@ -71,6 +94,7 @@ public final class RoundService {
         this.protection = protection;
         this.mode = mode;
         this.progress = progress;
+        this.arenaConfigReload = arenaConfigReload == null ? () -> { } : arenaConfigReload;
     }
 
     public Round round() {
@@ -119,7 +143,10 @@ public final class RoundService {
             plugin.getLogger().info("No arena configured; deployment stays closed until one is set up.");
             return;
         }
-        if (round.recover()) beginRestoreWorkflow();
+        if (round.recover()) {
+            snapshotStore.preload(arenaStore.activeMapId()); // warm the decode while the restore sets up
+            beginRestoreWorkflow();
+        }
     }
 
     /**
@@ -152,6 +179,8 @@ public final class RoundService {
 
     private void startRestoreTask() {
         if (restoreTask != null) return;
+        restoreLastProgress = -1;
+        restoreTicksSinceProgress = 0;
         restoreTask = Bukkit.getScheduler().runTaskTimer(plugin, this::tickRestore, 1L, 1L);
     }
 
@@ -165,13 +194,31 @@ public final class RoundService {
         try {
             if (!restore.isRestoring()) {
                 stopRestoreTask();
-                if (round.state() == RoundState.RESTORING) completeRestore(restore.restoreFailed());
+                // Only an explicit success may open the round: CANCELLED/IDLE/FAILED all lock.
+                if (round.state() == RoundState.RESTORING) completeRestore(!restore.restoreSucceeded());
                 return;
             }
-            progress.update(restore.progressPercent());
+            int currentProgress = restore.progressPercent();
+            if (currentProgress != restoreLastProgress) {
+                restoreLastProgress = currentProgress;
+                restoreTicksSinceProgress = 0;
+            } else if (++restoreTicksSinceProgress >= RESTORE_NO_PROGRESS_TIMEOUT_TICKS) {
+                plugin.getLogger().log(Level.SEVERE, "Arena restore watchdog: no progress for "
+                        + restoreTicksSinceProgress + " ticks (progress " + currentProgress
+                        + "%); failing the restore and locking the arena.");
+                stopRestoreTask();
+                try {
+                    restore.cancel();
+                } catch (RuntimeException cancelFailure) {
+                    plugin.getLogger().log(Level.SEVERE, "Restore cancellation failed", cancelFailure);
+                }
+                completeRestore(true);
+                return;
+            }
+            progress.update(currentProgress);
             if (restore.restoreStep()) {
                 stopRestoreTask();
-                completeRestore(restore.restoreFailed());
+                completeRestore(!restore.restoreSucceeded());
             }
         } catch (RuntimeException exception) {
             failRestore(exception);
@@ -193,6 +240,9 @@ public final class RoundService {
             plugin.getLogger().log(Level.SEVERE, "Restore cancellation failed", cancelFailure);
         }
         if (round.state() == RoundState.RESTORING) {
+            // The lock is now for a restore failure; a deliberate /bg restore retry starts fresh.
+            lockOnRestoreComplete = false;
+            arenaStatus.markIntegrity(ArenaIntegrity.State.FAILED);
             round.restoreFailed();
             progress.finish();
             announce("<red>Round orchestration failed; the arena is locked. "
@@ -204,6 +254,8 @@ public final class RoundService {
     private void completeRestore(boolean failed) {
         if (round.state() != RoundState.RESTORING) return;
         if (failed) {
+            lockOnRestoreComplete = false;
+            arenaStatus.markIntegrity(ArenaIntegrity.State.FAILED);
             round.restoreFailed();
             progress.finish();
             // Protection stays frozen while locked: the arena is not trustworthy.
@@ -224,7 +276,20 @@ public final class RoundService {
                         "arena readiness after a verified restore is " + readiness));
                 return;
             }
+            if (lockOnRestoreComplete) {
+                // onRoundEnd failed, so participant cleanup is uncertain: the arena is reconciled
+                // but must not reopen until an admin deliberately retries after checking players.
+                lockOnRestoreComplete = false;
+                round.restoreFailed();
+                progress.finish();
+                announce("<red>Round ended but player cleanup failed; the arena is locked. "
+                        + "An admin must check participant state, then retry with /bg restore.");
+                return;
+            }
+            // Only a verified, READY arena may be marked CLEAN; this runs before the round reopens.
+            arenaStatus.markIntegrity(ArenaIntegrity.State.CLEAN);
             protection.setRestoreInProgress(false, null);
+            snapshotStore.preload(arenaStore.activeMapId()); // keep the next round's restore warm
         } catch (RuntimeException exception) {
             protection.setRestoreInProgress(true, arenaStore.region());
             failRestore(exception);
@@ -249,7 +314,11 @@ public final class RoundService {
         if (hubLocation == null) respawnTargets.clear();
         else respawnTargets.replaceAll((uuid, location) -> hubLocation);
         // A mode callback must never wedge the round in RESTORING: isolate it, then restore.
-        modeCallback("onRoundEnd", () -> mode.onRoundEnd(result));
+        // On failure the restore still evacuates/reconciles, but completion locks instead of
+        // reopening (see completeRestore): players may still carry round gear/session state.
+        if (!modeCallback("onRoundEnd", () -> mode.onRoundEnd(result))) {
+            lockOnRestoreComplete = true;
+        }
         announce("<yellow>Round " + result.roundNumber() + " ended.");
         beginRestoreWorkflow();
     }
@@ -276,6 +345,11 @@ public final class RoundService {
 
     public boolean startRound() {
         if (arenaStatus.readiness() != ArenaReadiness.READY) return false;
+        if (arenaStatus.needsRestore()) {
+            plugin.getLogger().warning("Refusing to start a round: the active arena needs a "
+                    + "restore first (state " + arenaStatus.integrityState() + ").");
+            return false;
+        }
         // Players already standing inside never cross the boundary, so the movement guard
         // cannot see them. Clear non-participant occupants before the round goes live;
         // refusing to start beats locking (an existing occupant may be teleport-proof).
@@ -311,6 +385,7 @@ public final class RoundService {
                 return false;
             }
             Location destination = ArenaEvacuation.safeDestination(region, hub(), online.getWorld());
+            ArenaEvacuation.release(online);
             if (destination == null || !online.teleport(destination)
                     || region.containsHorizontal(online.getLocation())) {
                 plugin.getLogger().warning("Could not evacuate " + online.getUniqueId()
@@ -338,6 +413,13 @@ public final class RoundService {
         }
         if (arenaStatus.readiness() != ArenaReadiness.READY) {
             message(player, "<red>The arena is not ready.");
+            return false;
+        }
+        // Opening a new round on an unreconciled arena is refused; joining a RUNNING round is
+        // unaffected (the arena legitimately differs from its snapshot mid-round).
+        if (round.state() == RoundState.IDLE && arenaStatus.needsRestore()) {
+            message(player, "<red>This arena needs a restore before a new round can start. "
+                    + "An admin can run /bg restore.");
             return false;
         }
         if (player.isDead()) {
@@ -369,6 +451,8 @@ public final class RoundService {
             pendingTeleports.remove(uuid);
         }
         if (!teleported) {
+            // The capture made in canJoin must not leak: discard it without applying it.
+            modeCallback("discardJoinCapture", () -> mode.discardJoinCapture(player));
             message(player, "<red>Could not teleport you into the arena.");
             return false;
         }
@@ -376,19 +460,24 @@ public final class RoundService {
         // ended up inside the footprint.
         ArenaRegion deployRegion = arenaStore.region();
         if (deployRegion != null && !deployRegion.contains(player.getLocation())) {
+            modeCallback("discardJoinCapture", () -> mode.discardJoinCapture(player));
             message(player, "<red>Deployment did not reach the arena; you were not admitted.");
             return false;
         }
         boolean started = round.state() == RoundState.IDLE;
         if (started && !evacuateNonParticipants(uuid)) {
-            Location hub = hub();
+            Location hub = safeHubLocation(player.getWorld());
+            ArenaEvacuation.release(player);
             if (hub != null) player.teleport(hub);
+            modeCallback("discardJoinCapture", () -> mode.discardJoinCapture(player));
             message(player, "<red>The arena could not be cleared; deployment was cancelled.");
             return false;
         }
         if (!round.join(uuid, settings.get().roundDurationSeconds())) {
-            Location hub = hub();
+            Location hub = safeHubLocation(player.getWorld());
+            ArenaEvacuation.release(player);
             if (hub != null) player.teleport(hub);
+            modeCallback("discardJoinCapture", () -> mode.discardJoinCapture(player));
             return false;
         }
         if (started) {
@@ -410,7 +499,8 @@ public final class RoundService {
         if (round.leave(uuid)) {
             modeCallback("onQuit", () -> mode.onQuit(round, player));
         }
-        Location hub = hub();
+        Location hub = safeHubLocation(player.getWorld());
+        ArenaEvacuation.release(player);
         if (hub != null) player.teleport(hub);
         message(player, "<red>Your loadout could not be prepared; you were returned to the hub.");
         // A round started only for this failed join has no roster left: end it so the arena
@@ -423,6 +513,7 @@ public final class RoundService {
         if (round.leave(player.getUniqueId())) modeCallback("onQuit", () -> mode.onQuit(round, player));
         respawnTargets.remove(player.getUniqueId());
         Location destination = safeHubLocation(player.getWorld());
+        ArenaEvacuation.release(player);
         if (destination != null) player.teleport(destination);
         // The roster is already updated; if the teleport was redirected back inside, this
         // player must not sit in the footprint as an unregistered occupant.
@@ -442,7 +533,8 @@ public final class RoundService {
 
     /**
      * Records the respawn destination; the round-end check happens on the next clock tick.
-     * Returns true when a participant respawns in-round (callers may then suppress death drops).
+     * Returns true when the death must not drop the participant's inventory (in-round respawn
+     * or elimination), so round-owned and restored original items are never lost to the arena.
      */
     public boolean onDeath(Player victim, Player killer) {
         if (victim == null || !round.isParticipant(victim.getUniqueId())) return false;
@@ -457,8 +549,10 @@ public final class RoundService {
         if (decision == EliminationDecision.ELIMINATE) {
             round.leave(victim.getUniqueId());
             modeCallback("onQuit", () -> mode.onQuit(round, victim));
-            respawnTargets.put(victim.getUniqueId(), hub());
-            return false;
+            respawnTargets.put(victim.getUniqueId(), safeHubLocation(victim.getWorld()));
+            // The original inventory is restored during the quit callback: keep it (and the
+            // round kit before it) out of the arena's death drops instead of destroying it.
+            return true;
         }
         ArenaMap map = arenaStore.activeMap();
         respawnTargets.put(victim.getUniqueId(), map == null ? hub() : map.spawn());
@@ -496,6 +590,7 @@ public final class RoundService {
         ArenaRegion region = arenaStore.region();
         if (region == null || !region.containsHorizontal(player.getLocation())) return;
         Location destination = ArenaEvacuation.safeDestination(region, hub(), player.getWorld());
+        ArenaEvacuation.release(player);
         if (destination == null || !player.teleport(destination)
                 || region.containsHorizontal(player.getLocation())) {
             player.kick(MiniMessage.miniMessage().deserialize(
@@ -533,8 +628,9 @@ public final class RoundService {
         if (round.state() == RoundState.RUNNING && !round.isParticipant(player.getUniqueId())
                 && !player.hasPermission("battlegrounds.admin")) {
             ArenaRegion running = arenaStore.region();
-            Location hub = hub();
+            Location hub = safeHubLocation(player.getWorld());
             if (running != null && hub != null && running.containsHorizontal(player.getLocation())) {
+                ArenaEvacuation.release(player);
                 player.teleport(hub);
             }
         }
@@ -545,6 +641,7 @@ public final class RoundService {
         if (region == null) region = arenaStore.region();
         if (region == null || !region.containsHorizontal(player.getLocation())) return;
         Location destination = ArenaEvacuation.safeDestination(region, hub(), player.getWorld());
+        ArenaEvacuation.release(player);
         if (destination == null || !player.teleport(destination)) {
             player.kick(MiniMessage.miniMessage().deserialize(
                     "<red>The arena is regenerating. Please rejoin in a moment."));
@@ -567,7 +664,28 @@ public final class RoundService {
             }
             if (mode.isRoundComplete(round)) endRound(EndReason.MODE);
         } catch (RuntimeException exception) {
+            handleClockFailure(exception);
+        }
+    }
+
+    /**
+     * A clock-tick throw must neither wedge a RUNNING round nor log once per second: log it once
+     * and end the round deterministically. Ending moves the round to RESTORING (later ticks return
+     * early), and any throw during the end itself is handled by the restore path, which locks.
+     */
+    private void handleClockFailure(RuntimeException exception) {
+        if (round.state() != RoundState.RUNNING) {
             failRestore(exception);
+            return;
+        }
+        plugin.getLogger().log(Level.SEVERE,
+                "Round clock tick failed; ending the round and restoring the arena", exception);
+        try {
+            endRound(EndReason.ERROR);
+        } catch (RuntimeException endFailure) {
+            plugin.getLogger().log(Level.SEVERE,
+                    "Ending the round after a clock failure also failed", endFailure);
+            failRestore(endFailure);
         }
     }
 
@@ -576,7 +694,9 @@ public final class RoundService {
         if (round.state() != RoundState.IDLE) return false;
         plugin.reloadConfig();
         settings.set(PluginSettings.from(plugin.getConfig(), plugin.getLogger()));
+        arenaConfigReload.run();
         arenaStore.load();
+        snapshotStore.preload(arenaStore.activeMapId()); // re-warm after the map switch/reload
         arenaStatus.refresh();
         protection.reload(loadSnapshot(arenaStore.activeMapId()));
         return true;

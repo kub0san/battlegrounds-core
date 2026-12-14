@@ -213,9 +213,13 @@ public final class LoadoutEditorMenu {
 
     // ---- Close handling: confirm when dirty --------------------------------------------
 
-    private void onClose(long menuToken) {
+    // Package-private: tests invoke the close handler directly (MockBukkit event dispatch
+    // skips disabled plugins' listeners, so a real close event cannot reach it disabled).
+    void onClose(long menuToken) {
         gui.unregister(player, menuToken);
-        if (!intentionalClose && gui.eligible(player) && isDirty()) {
+        // During onDisable, closeAll() fires this while the plugin is disabled: scheduling
+        // the DiscardConfirm reopen would throw IllegalPluginAccessException. Finalise below.
+        if (!intentionalClose && gui.plugin().isEnabled() && gui.eligible(player) && isDirty()) {
             // Opening a GUI inside the close event re-fires this same close event for the
             // editor inventory (openInventory closes the current one), recursing until
             // StackOverflow. Capture now, open next tick.
@@ -229,11 +233,11 @@ public final class LoadoutEditorMenu {
 
     /** Authoritative finalisation on close; {@code onSave} must not call {@code applyTo} itself. */
     void finishClose() {
-        // Reconciling first keeps cursor-held consumables in the count; then the cursor
-        // is cleared and applyTo re-places everything exactly once.
+        // Reconciling first keeps cursor-held consumables in the count. The cursor is
+        // cleared only after a successful applyTo: on overflow applyTo leaves the live
+        // inventory untouched (and returns false), so a pre-clear would lose the stack.
         gui.loadouts().reconcileConsumables(player);
-        clearCursor();
-        gui.loadouts().applyTo(player);
+        if (gui.loadouts().applyTo(player)) clearCursor();
     }
 
     private boolean isDirty() {

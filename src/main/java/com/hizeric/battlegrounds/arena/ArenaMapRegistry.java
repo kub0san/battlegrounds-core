@@ -142,8 +142,7 @@ public final class ArenaMapRegistry {
 
     private String normalize(String id) {
         String normalized = normalizeOrNull(id);
-        if (normalized == null) return ArenaMapIds.DEFAULT_MAP_ID;
-        if (!ArenaMapIds.isValid(normalized)) throw new IllegalArgumentException("Invalid arena map id: " + id);
+        if (normalized == null) throw new IllegalArgumentException("Invalid arena map id: " + id);
         return normalized;
     }
 

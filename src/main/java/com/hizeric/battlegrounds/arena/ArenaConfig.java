@@ -1,11 +1,17 @@
 package com.hizeric.battlegrounds.arena;
 
+import com.hizeric.battlegrounds.config.PluginSettings;
+
 import java.util.List;
 
 /**
  * Every tunable of the arena engine as plain values. Loaded from config.yml by the API layer and
  * clamped here, so an out-of-range value degrades to a safe bound instead of breaking a restore.
  * There is deliberately no switch for the NMS writer: it is the default and is guarded at runtime.
+ *
+ * <p>{@code nmsSectionThreshold} only routes changed sections to the NMS writer. The NMS module is
+ * not on the classpath in this build, so {@code SectionWriterLoader} returns null and the threshold
+ * is inert: every section goes through the API writer.</p>
  */
 public record ArenaConfig(
         int msPerTick,
@@ -32,7 +38,8 @@ public record ArenaConfig(
         ArenaConfig in = raw == null ? d : raw;
         return new ArenaConfig(
                 range("restore.ms-per-tick", in.msPerTick(), 1, 50, warnings),
-                range("restore.blocks-per-tick", in.blocksPerTick(), 16, 100_000, warnings),
+                range("restore.blocks-per-tick", in.blocksPerTick(),
+                        PluginSettings.MIN_RESTORE_BLOCKS_PER_TICK, PluginSettings.MAX_RESTORE_BLOCKS_PER_TICK, warnings),
                 range("restore.chunks-per-tick", in.chunksPerTick(), 1, 64, warnings),
                 range("restore.chunks-in-flight", in.chunksInFlight(), 1, 64, warnings),
                 range("restore.scans-in-flight", in.scansInFlight(), 1, 128, warnings),
