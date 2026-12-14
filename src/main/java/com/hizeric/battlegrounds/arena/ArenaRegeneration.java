@@ -15,6 +15,8 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -25,8 +27,9 @@ import java.util.logging.Logger;
  * <p>Layout, matching the existing plugin: {@code <battleground>/arena.yml} holds the maps, and
  * {@code <battleground>/arena/<mapId>/} holds {@code snapshot.bin} and {@code integrity.state}.</p>
  *
- * <p>Configuration is read once at start; changing it requires a restart, which keeps the engine's
- * per-restore config snapshot simple and predictable.</p>
+ * <p>Configuration lives in an {@link AtomicReference} handed to the engine/protection as a
+ * supplier, so {@code /bg reload} (idle only) can hot-swap it; the engine snapshots it per
+ * restore, so a live restore is never perturbed.</p>
  *
  * <p>Protection is kept in step automatically: it is pointed at the active snapshot at start, after
  * every verified restore, and after a confirmed capture.</p>
@@ -34,7 +37,7 @@ import java.util.logging.Logger;
 public final class ArenaRegeneration {
 
     private final JavaPlugin plugin;
-    private final ArenaConfig config;
+    private final AtomicReference<ArenaConfig> config;
     private final ArenaStore store;
     private final ArenaSnapshotStore snapshots;
     private final ArenaIntegrity integrity;
@@ -44,7 +47,7 @@ public final class ArenaRegeneration {
     private final ArenaRestoreEngine engine;
     private final SectionWriter writer;
 
-    private ArenaRegeneration(JavaPlugin plugin, ArenaConfig config, ArenaStore store,
+    private ArenaRegeneration(JavaPlugin plugin, AtomicReference<ArenaConfig> config, ArenaStore store,
                               ArenaSnapshotStore snapshots, ArenaIntegrity integrity, ArenaStatus status,
                               ArenaProtection protection, ArenaCaptureService capture,
                               ArenaRestoreEngine engine, SectionWriter writer) {
@@ -85,12 +88,13 @@ public final class ArenaRegeneration {
         snapshots.setIntegrity(integrity);
         ArenaStatus status = new ArenaStatus(store, snapshots, integrity);
 
-        ArenaProtection protection = new ArenaProtection(() -> config, store::region, plugin);
+        AtomicReference<ArenaConfig> configRef = new AtomicReference<>(config);
+        ArenaProtection protection = new ArenaProtection(configRef::get, store::region, plugin);
         protection.attachIntegrity(integrity, store::activeMapId);
         plugin.getServer().getPluginManager().registerEvents(protection, plugin);
 
         SectionWriter writer = SectionWriterLoader.load(logger);
-        ArenaRestoreEngine engine = new ArenaRestoreEngine(plugin, () -> config,
+        ArenaRestoreEngine engine = new ArenaRestoreEngine(plugin, configRef::get,
                 BlockEntityRegistry.withDefaults(), integrity, writer,
                 () -> refreshProtection(protection, snapshots, store, logger));
         ArenaCaptureService capture = new ArenaCaptureService(snapshots, integrity, 60_000L);
@@ -100,7 +104,7 @@ public final class ArenaRegeneration {
             logger.warning("Arena '" + store.activeMapId() + "' is " + status.integrityState()
                     + ": it may differ from its snapshot. Restore it before starting a round.");
         }
-        return new ArenaRegeneration(plugin, config, store, snapshots, integrity, status,
+        return new ArenaRegeneration(plugin, configRef, store, snapshots, integrity, status,
                 protection, capture, engine, writer);
     }
 
@@ -177,7 +181,12 @@ public final class ArenaRegeneration {
     }
 
     public ArenaConfig config() {
-        return config;
+        return config.get();
+    }
+
+    /** Hot-swaps the live config read by the engine/protection suppliers (idle reload only). */
+    public void replaceConfig(ArenaConfig newConfig) {
+        config.set(Objects.requireNonNull(newConfig, "newConfig"));
     }
 
     /** Admin status, one line each. Safe to call from the main thread at any time. */

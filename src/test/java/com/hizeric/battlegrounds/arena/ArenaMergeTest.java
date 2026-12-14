@@ -4,10 +4,14 @@ import com.hizeric.battlegrounds.arena.restore.WritePlanner;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.ChunkPos;
 import com.hizeric.battlegrounds.arena.snapshot.SnapshotDiff;
+import com.hizeric.battlegrounds.config.PluginSettings;
+import com.hizeric.battlegrounds.kit.KitDefinition;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -60,6 +64,26 @@ class ArenaMergeTest {
         assertEquals(0, clamped.maxChunkRetries());
         assertEquals(1, clamped.nmsSectionThreshold());
         assertFalse(warnings.isEmpty());
+    }
+
+    @Test
+    void loaderOverlaysArenaSectionOnLiveSettings() {
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("arena.restore.max-rounds", 9);
+        config.set("arena.restore.blocks-per-tick", 8192);
+        // Built directly (not defaults()) so the test needs no MockBukkit server for ItemStacks.
+        PluginSettings live = new PluginSettings(1200, 15, true, true, 5, 256, 4, null,
+                0, 10, new KitDefinition(null, null, null), List.of(), true, Set.of());
+        List<String> warnings = new java.util.ArrayList<>();
+
+        ArenaConfig built = ArenaConfigLoader.load(live, config.getConfigurationSection("arena"), warnings);
+
+        assertEquals(9, built.maxRounds());
+        assertEquals(8192, built.blocksPerTick());
+        // Keys absent from the section fall back to the live settings, not ArenaConfig defaults.
+        assertEquals(live.restoreMsPerTick(), built.msPerTick());
+        assertEquals(live.restoreChunksPerTick(), built.chunksPerTick());
+        assertEquals(live.protectionEnabled(), built.protectionEnabled());
     }
 
     @Test
