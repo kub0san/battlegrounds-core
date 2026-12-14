@@ -95,6 +95,9 @@ public final class MarketMenu {
                 GuiService.message(player, "<green>Purchase complete.");
                 new MarketMenu(gui, player).show();
             }
+            // MarketService already messaged the player honestly (charged, not yet placed);
+            // refresh so balance/counts reflect the committed purchase. No "complete" text.
+            case FAILURE_TO_APPLY -> new MarketMenu(gui, player).show();
             case UNAFFORDABLE -> GuiService.message(player, "<red>Not enough credits.");
             case LIMIT_REACHED -> GuiService.message(player, "<red>Purchase limit reached for this offer.");
             case NO_SPACE -> GuiService.message(player, "<red>Your loadout has no room for that.");

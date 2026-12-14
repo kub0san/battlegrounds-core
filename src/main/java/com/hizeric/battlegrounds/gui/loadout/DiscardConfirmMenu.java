@@ -77,14 +77,20 @@ public final class DiscardConfirmMenu {
     /** Authoritative finalisation for the non-resume paths (discard click, forced close). */
     private void discardStaged() {
         gui.loadouts().reconcileConsumables(player);
-        try { player.setItemOnCursor(null); } catch (RuntimeException ignored) { }
-        gui.loadouts().applyTo(player);
+        // Clear the cursor only after a successful applyTo, mirroring the editor: on
+        // overflow applyTo returns false untouched, and a pre-clear would lose the stack.
+        if (gui.loadouts().applyTo(player)) {
+            try { player.setItemOnCursor(null); } catch (RuntimeException ignored) { }
+        }
     }
 
-    private void onClose(long menuToken) {
+    // Package-private for tests, as in LoadoutEditorMenu (see there).
+    void onClose(long menuToken) {
         if (closingIntentionally) return;
         gui.unregister(player, menuToken);
-        if (!gui.eligible(player)) {
+        // Disabled (onDisable closeAll): scheduling the editor reopen would throw
+        // IllegalPluginAccessException; finalise instead, as in the forced-close path.
+        if (!gui.plugin().isEnabled() || !gui.eligible(player)) {
             // Forced close (round ended, quit handling, …): finalise instead of reopening.
             discardStaged();
             return;
