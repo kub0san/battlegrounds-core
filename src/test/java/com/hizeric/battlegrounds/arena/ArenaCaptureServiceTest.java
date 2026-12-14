@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockbukkit.mockbukkit.MockBukkit;
 import org.mockbukkit.mockbukkit.ServerMock;
+import org.mockbukkit.mockbukkit.entity.PlayerMock;
 import org.mockbukkit.mockbukkit.world.WorldMock;
 
 import java.io.IOException;
@@ -97,5 +98,79 @@ class ArenaCaptureServiceTest {
         assertNull(service.pending("default"));
         assertFalse(store.exists("default"));
         assertFalse(Files.exists(store.stagedPath("default")));
+    }
+
+    @Test
+    void pendingEntryExpiresAndDropsTheStagedFile() throws IOException {
+        ArenaCaptureService expiring = new ArenaCaptureService(store,
+                new ArenaIntegrity(tempDir.resolve("arena"), Logger.getLogger("test")), 0L);
+        world.getBlockAt(1, 64, 1).setType(Material.STONE);
+        expiring.stage("default", region, false);
+        assertTrue(Files.exists(store.stagedPath("default")));
+
+        assertNull(expiring.pending("default"), "a zero-length window means the entry is already expired");
+        assertFalse(Files.exists(store.stagedPath("default")));
+        assertThrows(IllegalStateException.class, () -> expiring.confirm("default"));
+    }
+
+    @Test
+    void pendingEntrySurvivesUntilItsWindowCloses() throws IOException {
+        world.getBlockAt(1, 64, 1).setType(Material.STONE);
+        ArenaCaptureService.Pending staged = service.stage("default", region, false);
+
+        assertEquals(staged, service.pending("default"));
+        service.confirm("default");
+        assertNull(service.pending("default"));
+    }
+
+    @Test
+    void stageRefusesADirtyArenaUnlessForced() throws IOException {
+        ArenaIntegrity integrity = new ArenaIntegrity(tempDir.resolve("arena"), Logger.getLogger("test"));
+        integrity.markDirty("default");
+        ArenaCaptureService guarded = new ArenaCaptureService(store, integrity, 60_000L);
+
+        assertThrows(IllegalStateException.class, () -> guarded.stage("default", region, false));
+        assertTrue(guarded.stage("default", region, true) != null);
+    }
+
+    @Test
+    void stageRefusesPlayersInsideUnlessForced() throws IOException {
+        PlayerMock player = server.addPlayer();
+        player.teleport(new Location(world, 2, 64, 2));
+
+        assertThrows(IllegalStateException.class, () -> service.stage("default", region, false));
+        assertTrue(service.stage("default", region, true) != null);
+    }
+
+    @Test
+    void restageReplacesThePendingCandidate() throws IOException {
+        world.getBlockAt(1, 64, 1).setType(Material.STONE);
+        service.stage("default", region, false);
+        world.getBlockAt(1, 64, 1).setType(Material.DIRT);
+        ArenaCaptureService.Pending second = service.stage("default", region, false);
+
+        assertEquals(second, service.pending("default"));
+        service.confirm("default");
+        assertEquals("minecraft:dirt", store.load("default").stateAt(1, 64, 1));
+    }
+
+    @Test
+    void confirmWithoutAStageThrowsAndCancelIsHarmless() throws IOException {
+        assertThrows(IllegalStateException.class, () -> service.confirm("default"));
+        service.cancel("default");
+        assertNull(service.pending("default"));
+    }
+
+    @Test
+    void confirmLeavesTheIntegrityStateUntouched() throws IOException {
+        ArenaIntegrity integrity = new ArenaIntegrity(tempDir.resolve("arena"), Logger.getLogger("test"));
+        integrity.markDirty("default");
+        ArenaCaptureService forced = new ArenaCaptureService(store, integrity, 60_000L);
+
+        forced.stage("default", region, true);
+        forced.confirm("default");
+
+        assertTrue(integrity.needsRestore("default"),
+                "confirming a forced capture must not declare the arena verified");
     }
 }
