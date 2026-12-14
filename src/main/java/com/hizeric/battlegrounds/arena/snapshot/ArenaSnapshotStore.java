@@ -1,6 +1,7 @@
 package com.hizeric.battlegrounds.arena.snapshot;
 
 import com.hizeric.battlegrounds.arena.ArenaIntegrity;
+import com.hizeric.battlegrounds.arena.ArenaProtection;
 import com.hizeric.battlegrounds.arena.ArenaRegion;
 import com.hizeric.battlegrounds.arena.restore.blockentity.BlockEntityRegistry;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot.BlockEntityRecord;
@@ -67,6 +68,7 @@ public final class ArenaSnapshotStore {
     private final BlockEntityRegistry blockEntities;
     private final Map<String, Cached> cache = new HashMap<>();
     private ArenaIntegrity integrity;
+    private ArenaProtection protection;
 
     public ArenaSnapshotStore(Path arenaRoot, Logger logger) {
         this(arenaRoot, logger, BlockEntityRegistry.withDefaults());
@@ -76,11 +78,44 @@ public final class ArenaSnapshotStore {
         this.arenaRoot = Objects.requireNonNull(arenaRoot, "arenaRoot");
         this.logger = Objects.requireNonNull(logger, "logger");
         this.blockEntities = Objects.requireNonNull(blockEntities, "blockEntities");
+        discardOrphanStagedFiles();
     }
 
-    /** After a successful capture the world is, by definition, the baseline: mark it clean. */
     public void setIntegrity(ArenaIntegrity integrity) {
         this.integrity = integrity;
+    }
+
+    /** When set, captures freeze the region via protection so the world cannot change mid-scan. */
+    public void setProtection(ArenaProtection protection) {
+        this.protection = protection;
+    }
+
+    /**
+     * Staged candidates live only in memory plus this file, and pending state does not survive a
+     * restart, so any {@code snapshot.bin.staged} found at startup is an orphan: delete it rather
+     * than let it linger or be promoted by accident.
+     */
+    private void discardOrphanStagedFiles() {
+        if (!Files.isDirectory(arenaRoot)) return;
+        try (var stream = Files.walk(arenaRoot, 2)) {
+            for (Path staged : stream
+                    .filter(p -> Files.isRegularFile(p)
+                            && p.getFileName().toString().startsWith(FILE_NAME + ".staged"))
+                    .toList()) {
+                try {
+                    if (Files.deleteIfExists(staged)) {
+                        logger.info("Discarded orphan staged arena snapshot " + staged
+                                + "; staged captures do not survive a restart.");
+                    }
+                } catch (IOException e) {
+                    logger.log(Level.WARNING, "Could not discard orphan staged arena snapshot "
+                            + staged + "; it will never be promoted automatically.", e);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            logger.log(Level.WARNING, "Could not scan for orphan staged arena snapshots under "
+                    + arenaRoot, e);
+        }
     }
 
     public Path snapshotPath(String mapId) {
@@ -110,13 +145,42 @@ public final class ArenaSnapshotStore {
             ArenaSnapshot hit = cached.snapshot().get();
             if (hit != null) return hit;
         }
+        try {
+            ArenaSnapshot decoded = decodeFile(file);
+            cache.put(mapId, new Cached(size, modified, new SoftReference<>(decoded)));
+            return decoded;
+        } catch (IOException | RuntimeException primaryFailure) {
+            // A corrupt primary must not lock the arena while a valid rotated backup exists.
+            for (int i = 1; i <= BACKUPS; i++) {
+                Path backup = file.resolveSibling(FILE_NAME + ".bak" + i);
+                if (!Files.isRegularFile(backup)) continue;
+                try {
+                    ArenaSnapshot recovered = decodeFile(backup);
+                    logger.warning("Arena snapshot for map '" + mapId + "' at " + file
+                            + " is unreadable (" + primaryFailure.getMessage()
+                            + "); recovered from backup " + backup + ".");
+                    // Cache under the primary's metadata: while the primary is unchanged the
+                    // recovery result is stable, so status checks do not re-decode every time.
+                    cache.put(mapId, new Cached(size, modified, new SoftReference<>(recovered)));
+                    return recovered;
+                } catch (IOException | RuntimeException backupFailure) {
+                    logger.fine("Backup " + backup + " is also unreadable: "
+                            + backupFailure.getMessage());
+                }
+            }
+            if (primaryFailure instanceof IOException io) throw io;
+            throw (RuntimeException) primaryFailure;
+        }
+    }
+
+    /** Size-checked decode of one snapshot file; refuses oversized files before reading them. */
+    private static ArenaSnapshot decodeFile(Path file) throws IOException {
+        long size = Files.size(file);
         if (size > MAX_SNAPSHOT_BYTES) {
             throw new IOException("arena snapshot file is too large (" + size + " bytes, max "
                     + MAX_SNAPSHOT_BYTES + "): " + file);
         }
-        ArenaSnapshot decoded = ArenaSnapshotCodec.decode(Files.readAllBytes(file));
-        cache.put(mapId, new Cached(size, modified, new SoftReference<>(decoded)));
-        return decoded;
+        return ArenaSnapshotCodec.decode(Files.readAllBytes(file));
     }
 
     /** Atomic, durable write: backups, temp file, fsync, replace in one move, fsync the directory. */
@@ -162,7 +226,8 @@ public final class ArenaSnapshotStore {
         Files.copy(target, target.resolveSibling(FILE_NAME + ".bak1"), StandardCopyOption.REPLACE_EXISTING);
     }
 
-    private static void syncDirectory(Path directory) {
+    /** Best-effort fsync of a directory so a rename inside it survives power loss. */
+    public static void syncDirectory(Path directory) {
         try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
             channel.force(true);
         } catch (IOException | RuntimeException ignored) {
@@ -176,14 +241,40 @@ public final class ArenaSnapshotStore {
      * copies and empty sections are not read at all, which is the bulk of a typical arena.
      */
     public ArenaSnapshot capture(String mapId, ArenaRegion region) throws IOException {
+        boolean frozen = protection != null;
         ArenaSnapshot snapshot = snapshotRegion(mapId, region);
         save(mapId, snapshot);
-        if (integrity != null) integrity.markClean(mapId);
+        if (integrity != null) {
+            if (frozen) {
+                integrity.markClean(mapId);
+            } else {
+                // Unfrozen: the scan may have baked in mid-capture world changes, so the result
+                // must not be declared CLEAN over a possibly hybrid baseline.
+                logger.warning("Captured arena snapshot for map '" + mapId + "' without a "
+                        + "protection freeze; integrity state left unchanged — run /bg restore "
+                        + "to verify the arena against this baseline before opening a round.");
+            }
+        }
         return snapshot;
     }
 
-    /** Reads the region from the world into memory without saving anything. */
+    /**
+     * Reads the region from the world into memory without saving anything. When protection is
+     * wired, the region is frozen for the scan (a freeze already running, e.g. a restore, is
+     * left running) and unfrozen afterwards.
+     */
     public ArenaSnapshot snapshotRegion(String mapId, ArenaRegion region) throws IOException {
+        boolean freezeHere = protection != null && region != null
+                && !protection.isRestoreInProgress();
+        if (freezeHere) protection.setRestoreInProgress(true, region);
+        try {
+            return scanRegion(mapId, region);
+        } finally {
+            if (freezeHere) protection.setRestoreInProgress(false, null);
+        }
+    }
+
+    private ArenaSnapshot scanRegion(String mapId, ArenaRegion region) throws IOException {
         World world = region == null ? null : region.world();
         if (world == null) {
             throw new IOException("arena world is not loaded; cannot capture map " + mapId);
@@ -295,7 +386,7 @@ public final class ArenaSnapshotStore {
     public ArenaSnapshot loadStaged(String mapId) throws IOException {
         Path file = stagedPath(mapId);
         if (!Files.isRegularFile(file)) return null;
-        return ArenaSnapshotCodec.decode(Files.readAllBytes(file));
+        return decodeFile(file);
     }
 
     /** Makes the staged candidate the baseline (with backup rotation), then removes the stage. */

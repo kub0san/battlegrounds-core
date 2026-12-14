@@ -509,6 +509,18 @@ class PlayerSessionServiceTest {
     }
 
     @Test
+    void oversizedPreservedSnapshotIsBlockedWithoutParsing() throws Exception {
+        PlayerMock player = server.addPlayer();
+        Path file = tempDir.resolve(player.getUniqueId() + ".yml");
+        Files.write(file, new byte[(int) PlayerSessionService.MAX_SNAPSHOT_FILE_BYTES + 1]);
+
+        PlayerSessionService reloaded = new PlayerSessionService(tempDir, Logger.getLogger("test"));
+
+        assertEquals(CaptureResult.BLOCKED_UNREADABLE, reloaded.capture(player));
+        assertTrue(Files.exists(file), "an oversized file is retained for manual recovery");
+    }
+
+    @Test
     void saveHandoffFailureRetainsSnapshot() {
         PlayerMock player = server.addPlayer();
         player.getInventory().setItem(0, new ItemStack(Material.DIAMOND));

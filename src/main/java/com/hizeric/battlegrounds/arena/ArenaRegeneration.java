@@ -92,6 +92,7 @@ public final class ArenaRegeneration {
         ArenaProtection protection = new ArenaProtection(configRef::get, store::region, plugin);
         protection.attachIntegrity(integrity, store::activeMapId);
         plugin.getServer().getPluginManager().registerEvents(protection, plugin);
+        snapshots.setProtection(protection);
 
         SectionWriter writer = SectionWriterLoader.load(logger);
         ArenaRestoreEngine engine = new ArenaRestoreEngine(plugin, configRef::get,

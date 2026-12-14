@@ -1,11 +1,15 @@
 package com.hizeric.battlegrounds.arena;
 
+import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
+
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -100,10 +104,14 @@ public final class ArenaIntegrity {
         Files.createDirectories(target.getParent());
         Path temp = target.resolveSibling(FILE + ".tmp");
         Files.writeString(temp, state.name(), StandardCharsets.UTF_8);
+        try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
         try {
             Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (AtomicMoveNotSupportedException e) {
             Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
         }
+        ArenaSnapshotStore.syncDirectory(target.getParent());
     }
 }
