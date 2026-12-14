@@ -250,6 +250,55 @@ class BgCommandTest {
     }
 
     @Test
+    void nonAdminWandInteractionIsNotCancelled() {
+        harness.player.setOp(true);
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        var wand = wandInInventory();
+        harness.player.setOp(false);
+        harness.player.getInventory().setItemInMainHand(wand);
+
+        var event = new org.bukkit.event.player.PlayerInteractEvent(harness.player,
+                org.bukkit.event.block.Action.LEFT_CLICK_BLOCK, wand,
+                harness.world.getBlockAt(20, 60, 20), org.bukkit.block.BlockFace.UP,
+                org.bukkit.inventory.EquipmentSlot.HAND);
+        harness.server.getPluginManager().callEvent(event);
+
+        assertFalse(event.isCancelled());
+    }
+
+    @Test
+    void offHandWandSelectsAndCancels() {
+        harness.player.setOp(true);
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        var wand = wandInInventory();
+        harness.player.getInventory().setItemInMainHand(null);
+        harness.player.getInventory().setItemInOffHand(wand);
+
+        var left = new org.bukkit.event.player.PlayerInteractEvent(harness.player,
+                org.bukkit.event.block.Action.LEFT_CLICK_BLOCK, wand,
+                harness.world.getBlockAt(20, 60, 20), org.bukkit.block.BlockFace.UP,
+                org.bukkit.inventory.EquipmentSlot.OFF_HAND);
+        harness.server.getPluginManager().callEvent(left);
+        assertTrue(left.isCancelled());
+
+        var right = new org.bukkit.event.player.PlayerInteractEvent(harness.player,
+                org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK, wand,
+                harness.world.getBlockAt(23, 62, 23), org.bukkit.block.BlockFace.UP,
+                org.bukkit.inventory.EquipmentSlot.OFF_HAND);
+        harness.server.getPluginManager().callEvent(right);
+        assertTrue(right.isCancelled());
+
+        harness.player.teleport(new Location(harness.hubWorld, 0, 64, 0));
+        command.execute(harness.player, new String[]{"map", "set", "other"});
+        assertTrue(harness.store.mapIds().contains("other"));
+
+        var broken = new org.bukkit.event.block.BlockBreakEvent(
+                harness.world.getBlockAt(30, 64, 30), harness.player);
+        harness.server.getPluginManager().callEvent(broken);
+        assertTrue(broken.isCancelled(), "an off-hand wand also cancels block break");
+    }
+
+    @Test
     void mapSetWithExistingDefaultFails() {
         harness.player.setOp(true);
 

@@ -266,7 +266,7 @@ public final class RoundListener implements Listener {
     public void onHangingBreak(HangingBreakByEntityEvent event) {
         if (rounds.round().state() != RoundState.RUNNING) return;
         if (!inArena(event.getEntity().getLocation())) return;
-        if (event.getRemover() instanceof Player remover && isAdmin(remover)) return;
+        if (isAdmin(attackerOf(event.getRemover()))) return;
         event.setCancelled(true);
     }
 

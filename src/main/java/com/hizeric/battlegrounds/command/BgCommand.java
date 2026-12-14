@@ -39,7 +39,6 @@ import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -505,16 +504,15 @@ public final class BgCommand implements BasicCommand, Listener {
 
     @EventHandler(priority = EventPriority.HIGH)
     public void onWandInteract(PlayerInteractEvent event) {
-        if (event.getHand() != EquipmentSlot.HAND || !isWand(event.getItem())) return;
+        // event.getItem() is the stack in the hand that fired this event, so each hand is
+        // handled once and a non-admin keeps the normal interaction.
+        if (!isWand(event.getItem())) return;
         if (event.getClickedBlock() == null) return;
+        Player player = event.getPlayer();
+        if (!player.hasPermission("battlegrounds.admin")) return;
         event.setCancelled(true);
         event.setUseItemInHand(Event.Result.DENY);
         event.setUseInteractedBlock(Event.Result.DENY);
-        Player player = event.getPlayer();
-        if (!player.hasPermission("battlegrounds.admin")) {
-            msg(player, "<red>You lack permission.");
-            return;
-        }
         var block = event.getClickedBlock();
         BlockPosition position = new BlockPosition(block.getX(), block.getY(), block.getZ());
         if (event.getAction() == Action.LEFT_CLICK_BLOCK) {
@@ -540,7 +538,10 @@ public final class BgCommand implements BasicCommand, Listener {
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onWandBreak(BlockBreakEvent event) {
-        if (isWand(event.getPlayer().getInventory().getItemInMainHand())) event.setCancelled(true);
+        var inventory = event.getPlayer().getInventory();
+        if (isWand(inventory.getItemInMainHand()) || isWand(inventory.getItemInOffHand())) {
+            event.setCancelled(true);
+        }
     }
 
     private boolean isWand(ItemStack item) {
