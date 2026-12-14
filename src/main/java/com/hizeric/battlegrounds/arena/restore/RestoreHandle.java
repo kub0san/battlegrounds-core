@@ -19,6 +19,12 @@ public interface RestoreHandle {
     /** True when the last restore failed or could not be verified. */
     boolean restoreFailed();
 
+    /** True only when the last restore finished with an explicit verified success. */
+    default boolean restoreSucceeded() {
+        RestoreResult result = lastResult();
+        return result != null && result.success();
+    }
+
     /** 0..100 progress; only a verified restore ever reports 100. */
     int progressPercent();
 

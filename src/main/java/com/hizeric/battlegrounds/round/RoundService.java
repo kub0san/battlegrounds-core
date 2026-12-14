@@ -54,9 +54,19 @@ public final class RoundService {
     /** Players being teleported into the arena by this plugin; the boundary guard exempts them. */
     private final java.util.Set<UUID> pendingTeleports = new java.util.HashSet<>();
 
+    /**
+     * No-progress watchdog bound: 60s at 20 TPS. Generous vs. the engine retry backoff (128 ticks
+     * at the default 3 retries) and vs. the time for a healthy restore to move progressPercent by
+     * 1%, so a legitimately slow large restore does not false-trigger; a hung load/scan future
+     * (progress frozen forever) eventually trips it.
+     */
+    static final int RESTORE_NO_PROGRESS_TIMEOUT_TICKS = 1200;
+
     private BukkitTask clockTask;
     private BukkitTask restoreTask;
     private boolean warned;
+    private int restoreLastProgress = -1;
+    private int restoreTicksSinceProgress;
 
     public RoundService(JavaPlugin plugin, SettingsHolder settings, ArenaStore arenaStore,
                         ArenaSnapshotStore snapshotStore, ArenaStatus arenaStatus,
@@ -152,6 +162,8 @@ public final class RoundService {
 
     private void startRestoreTask() {
         if (restoreTask != null) return;
+        restoreLastProgress = -1;
+        restoreTicksSinceProgress = 0;
         restoreTask = Bukkit.getScheduler().runTaskTimer(plugin, this::tickRestore, 1L, 1L);
     }
 
@@ -165,13 +177,31 @@ public final class RoundService {
         try {
             if (!restore.isRestoring()) {
                 stopRestoreTask();
-                if (round.state() == RoundState.RESTORING) completeRestore(restore.restoreFailed());
+                // Only an explicit success may open the round: CANCELLED/IDLE/FAILED all lock.
+                if (round.state() == RoundState.RESTORING) completeRestore(!restore.restoreSucceeded());
                 return;
             }
-            progress.update(restore.progressPercent());
+            int currentProgress = restore.progressPercent();
+            if (currentProgress != restoreLastProgress) {
+                restoreLastProgress = currentProgress;
+                restoreTicksSinceProgress = 0;
+            } else if (++restoreTicksSinceProgress >= RESTORE_NO_PROGRESS_TIMEOUT_TICKS) {
+                plugin.getLogger().log(Level.SEVERE, "Arena restore watchdog: no progress for "
+                        + restoreTicksSinceProgress + " ticks (progress " + currentProgress
+                        + "%); failing the restore and locking the arena.");
+                stopRestoreTask();
+                try {
+                    restore.cancel();
+                } catch (RuntimeException cancelFailure) {
+                    plugin.getLogger().log(Level.SEVERE, "Restore cancellation failed", cancelFailure);
+                }
+                completeRestore(true);
+                return;
+            }
+            progress.update(currentProgress);
             if (restore.restoreStep()) {
                 stopRestoreTask();
-                completeRestore(restore.restoreFailed());
+                completeRestore(!restore.restoreSucceeded());
             }
         } catch (RuntimeException exception) {
             failRestore(exception);

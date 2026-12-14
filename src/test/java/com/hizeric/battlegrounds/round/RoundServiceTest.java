@@ -143,6 +143,45 @@ class RoundServiceTest {
     }
 
     @Test
+    void cancelledRestoreLocksInsteadOfReopening() {
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN);
+        assertEquals(RoundState.RESTORING, harness.service.round().state());
+
+        harness.restore.cancel();
+        harness.service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+    }
+
+    @Test
+    void idleRestoreDoesNotReopen() {
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN);
+        assertEquals(RoundState.RESTORING, harness.service.round().state());
+
+        harness.restore.goIdle();
+        harness.service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+    }
+
+    @Test
+    void hungRestoreIsLockedByWatchdogAfterBound() {
+        harness.service.join(harness.player);
+        harness.service.endRound(EndReason.ADMIN);
+        harness.restore.hang = true;
+
+        for (int i = 0; i < RoundService.RESTORE_NO_PROGRESS_TIMEOUT_TICKS + 1
+                && harness.service.round().state() == RoundState.RESTORING; i++) {
+            harness.service.tickRestore();
+        }
+
+        assertEquals(RoundState.LOCKED, harness.service.round().state());
+        assertFalse(harness.restore.isRestoring());
+    }
+
+    @Test
     void startupWithNoMapStaysIdle() {
         RoundService empty = harness.emptyArenaService(tempDir);
         empty.enable();
