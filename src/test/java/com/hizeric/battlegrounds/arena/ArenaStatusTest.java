@@ -17,6 +17,7 @@ import java.util.UUID;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ArenaStatusTest {
 
@@ -116,6 +117,21 @@ class ArenaStatusTest {
                 base.capturedAt(), base.palette(), chunks, base.blockEntities()));
 
         assertEquals(ArenaReadiness.INVALID, status.refresh());
+    }
+
+    @Test
+    void worldLoadAfterUnloadedInvalidIsReevaluatedWithoutReload() throws IOException {
+        store.setRegion("default", world, new BlockPosition(0, 60, 0), new BlockPosition(3, 63, 3));
+        store.setSpawn("default", new org.bukkit.Location(world, 1, 62, 1));
+        snapshots.capture("default", store.region());
+        assertTrue(server.removeWorld(world));
+
+        // The unloaded world is a temporary condition, so its INVALID result must not be cached.
+        assertEquals(ArenaReadiness.INVALID, status.readiness());
+
+        server.addWorld(world);
+
+        assertEquals(ArenaReadiness.READY, status.readiness());
     }
 
     @Test

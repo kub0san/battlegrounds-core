@@ -635,6 +635,58 @@ class RoundServiceTest {
     }
 
     @Test
+    void verifiedRestoreMarksIntegrityClean() {
+        ArenaIntegrity integrity = new ArenaIntegrity(
+                tempDir.resolve("integrity"), java.util.logging.Logger.getLogger("test"));
+        ArenaStatus status = new ArenaStatus(harness.store, harness.snapshots, integrity);
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, status, harness.restore, harness.protection,
+                harness.mode, new RestoreProgress());
+        assertTrue(service.join(harness.player));
+        integrity.markDirty("default");
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+
+        service.tickRestore();
+
+        assertEquals(RoundState.IDLE, service.round().state());
+        assertFalse(integrity.needsRestore("default"));
+    }
+
+    @Test
+    void postRestoreReadinessFailureLeavesIntegrityNonClean() {
+        ArenaIntegrity integrity = new ArenaIntegrity(
+                tempDir.resolve("integrity"), java.util.logging.Logger.getLogger("test"));
+        integrity.markClean("default");
+        class ArmingStatus extends ArenaStatus {
+            boolean armed;
+
+            ArmingStatus() {
+                super(harness.store, harness.snapshots, integrity);
+            }
+
+            @Override
+            public ArenaReadiness refresh() {
+                if (armed) return ArenaReadiness.INVALID;
+                return super.refresh();
+            }
+        }
+        ArmingStatus status = new ArmingStatus();
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, status, harness.restore, harness.protection,
+                harness.mode, new RestoreProgress());
+        assertTrue(service.join(harness.player));
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+        status.armed = true;
+
+        service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, service.round().state());
+        assertTrue(integrity.needsRestore("default"));
+    }
+
+    @Test
     void respawnTargetIsHonoredDuringTheRound() {
         harness.service.join(harness.player);
         assertTrue(harness.service.onDeath(harness.player, null));

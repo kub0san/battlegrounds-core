@@ -2,6 +2,7 @@ package com.hizeric.battlegrounds.round;
 
 import com.hizeric.battlegrounds.arena.ArenaMap;
 import com.hizeric.battlegrounds.arena.ArenaEvacuation;
+import com.hizeric.battlegrounds.arena.ArenaIntegrity;
 import com.hizeric.battlegrounds.arena.ArenaProtection;
 import com.hizeric.battlegrounds.arena.ArenaReadiness;
 import com.hizeric.battlegrounds.arena.ArenaRegion;
@@ -238,6 +239,7 @@ public final class RoundService {
         if (round.state() == RoundState.RESTORING) {
             // The lock is now for a restore failure; a deliberate /bg restore retry starts fresh.
             lockOnRestoreComplete = false;
+            arenaStatus.markIntegrity(ArenaIntegrity.State.FAILED);
             round.restoreFailed();
             progress.finish();
             announce("<red>Round orchestration failed; the arena is locked. "
@@ -250,6 +252,7 @@ public final class RoundService {
         if (round.state() != RoundState.RESTORING) return;
         if (failed) {
             lockOnRestoreComplete = false;
+            arenaStatus.markIntegrity(ArenaIntegrity.State.FAILED);
             round.restoreFailed();
             progress.finish();
             // Protection stays frozen while locked: the arena is not trustworthy.
@@ -280,6 +283,8 @@ public final class RoundService {
                         + "An admin must check participant state, then retry with /bg restore.");
                 return;
             }
+            // Only a verified, READY arena may be marked CLEAN; this runs before the round reopens.
+            arenaStatus.markIntegrity(ArenaIntegrity.State.CLEAN);
             protection.setRestoreInProgress(false, null);
         } catch (RuntimeException exception) {
             protection.setRestoreInProgress(true, arenaStore.region());

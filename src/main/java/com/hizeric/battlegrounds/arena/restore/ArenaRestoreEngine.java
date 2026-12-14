@@ -719,12 +719,11 @@ public final class ArenaRestoreEngine implements RestoreHandle {
             default -> RestoreResult.Outcome.CANCELLED;
         };
         lastResult = result(outcome, reason);
-        if (integrity != null && mapId != null) {
-            integrity.mark(mapId, switch (terminal) {
-                case SUCCEEDED -> ArenaIntegrity.State.CLEAN;
-                case FAILED -> ArenaIntegrity.State.FAILED;
-                default -> ArenaIntegrity.State.DIRTY;
-            });
+        // A verified restore is not yet a reopened arena: RoundService marks CLEAN only after its
+        // post-restore readiness check, so a later failure cannot leave CLEAN behind a LOCKED round.
+        if (integrity != null && mapId != null && terminal != Phase.SUCCEEDED) {
+            integrity.mark(mapId, terminal == Phase.FAILED
+                    ? ArenaIntegrity.State.FAILED : ArenaIntegrity.State.DIRTY);
         }
         if (terminal == Phase.FAILED) logger.severe("Arena restore for map '" + mapId + "' " + lastResult);
         else logger.info("Arena restore for map '" + mapId + "' " + lastResult);
