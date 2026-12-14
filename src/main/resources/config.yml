@@ -14,7 +14,7 @@ arena:
     worker-threads: 3          # restore worker threads (clamped 1-8; code default is CPU-derived, capped at 3)
     max-rounds: 5              # restore verification rounds (clamped 1-20)
     max-chunk-retries: 3       # retries per failed chunk load (clamped 0-10)
-    nms-section-threshold: 512 # section-size threshold for the NMS writer (clamped 1-4096); inert without the NMS module
+    nms-section-threshold: 512 # section-size threshold for the NMS writer (clamped 1-4096); requires the NMS module, which is not present in this build, so it is inert
     full-final-verify: true    # run a full final verification pass after writing
     strict-block-entities: false # fail the restore on block-entity issues instead of only warning
 hub:
