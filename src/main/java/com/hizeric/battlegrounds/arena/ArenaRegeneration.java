@@ -136,6 +136,7 @@ public final class ArenaRegeneration {
     public void confirmCapture(String mapId) throws IOException {
         capture.confirm(mapId);
         status.invalidate();
+        snapshots.preload(mapId); // the promote dropped the cached decode
         if (ArenaIntegrity.key(mapId).equals(store.activeMapId())) reloadProtection();
     }
 

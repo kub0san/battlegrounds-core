@@ -143,7 +143,10 @@ public final class RoundService {
             plugin.getLogger().info("No arena configured; deployment stays closed until one is set up.");
             return;
         }
-        if (round.recover()) beginRestoreWorkflow();
+        if (round.recover()) {
+            snapshotStore.preload(arenaStore.activeMapId()); // warm the decode while the restore sets up
+            beginRestoreWorkflow();
+        }
     }
 
     /**
@@ -286,6 +289,7 @@ public final class RoundService {
             // Only a verified, READY arena may be marked CLEAN; this runs before the round reopens.
             arenaStatus.markIntegrity(ArenaIntegrity.State.CLEAN);
             protection.setRestoreInProgress(false, null);
+            snapshotStore.preload(arenaStore.activeMapId()); // keep the next round's restore warm
         } catch (RuntimeException exception) {
             protection.setRestoreInProgress(true, arenaStore.region());
             failRestore(exception);
@@ -692,6 +696,7 @@ public final class RoundService {
         settings.set(PluginSettings.from(plugin.getConfig(), plugin.getLogger()));
         arenaConfigReload.run();
         arenaStore.load();
+        snapshotStore.preload(arenaStore.activeMapId()); // re-warm after the map switch/reload
         arenaStatus.refresh();
         protection.reload(loadSnapshot(arenaStore.activeMapId()));
         return true;

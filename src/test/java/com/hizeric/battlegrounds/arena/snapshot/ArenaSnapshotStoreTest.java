@@ -20,6 +20,8 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileTime;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
@@ -149,6 +151,62 @@ class ArenaSnapshotStoreTest {
         new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
 
         assertFalse(Files.exists(staged));
+    }
+
+    @Test
+    void preloadWarmsTheCacheSoLoadDoesNotRereadTheFile() throws IOException {
+        world.getBlockAt(1, 64, 1).setType(Material.STONE);
+        ArenaRegion region = new ArenaRegion(world.getUID(), world.getName(),
+                new BlockPosition(0, 64, 0), new BlockPosition(3, 65, 3));
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+        ArenaSnapshot captured = store.capture("default", region);
+
+        store.preload("default").join();
+
+        Path file = store.snapshotPath("default");
+        long size = Files.size(file);
+        FileTime modified = Files.getLastModifiedTime(file);
+        // Same size and mtime, unreadable content: only the preloaded cache can serve this load.
+        Files.write(file, new byte[(int) size]);
+        Files.setLastModifiedTime(file, modified);
+
+        assertEquals(captured.contentFingerprint(), store.load("default").contentFingerprint());
+    }
+
+    @Test
+    void preloadOfMissingSnapshotLeavesLoadUnchanged() throws IOException {
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+
+        store.preload("default").join();
+
+        assertNull(store.load("default"));
+    }
+
+    @Test
+    void preloadOfCorruptSnapshotDoesNotPoisonTheCache() throws IOException {
+        ArenaRegion region = new ArenaRegion(world.getUID(), world.getName(),
+                new BlockPosition(0, 64, 0), new BlockPosition(1, 65, 1));
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+        store.capture("default", region);
+        Files.writeString(store.snapshotPath("default"), "corrupt");
+
+        store.preload("default").join();
+
+        assertThrows(IOException.class, () -> store.load("default"));
+    }
+
+    @Test
+    void concurrentDuplicatePreloadsAreSafe() throws IOException {
+        world.getBlockAt(1, 64, 1).setType(Material.STONE);
+        ArenaRegion region = new ArenaRegion(world.getUID(), world.getName(),
+                new BlockPosition(0, 64, 0), new BlockPosition(3, 65, 3));
+        ArenaSnapshotStore store = new ArenaSnapshotStore(tempDir, Logger.getLogger("test"));
+        ArenaSnapshot captured = store.capture("default", region);
+
+        CompletableFuture.allOf(store.preload("default"), store.preload("default"),
+                store.preload("default")).join();
+
+        assertEquals(captured.contentFingerprint(), store.load("default").contentFingerprint());
     }
 
     @Test

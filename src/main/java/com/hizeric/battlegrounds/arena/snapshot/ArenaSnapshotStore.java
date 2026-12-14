@@ -31,6 +31,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -42,7 +44,8 @@ import java.util.logging.Logger;
  * <ul>
  *   <li><b>Cached decode.</b> Status checks, protection and the restore engine all call
  *       {@link #load}; the decoded snapshot is kept behind a soft reference keyed by the file's
- *       size and modification time, so the file is decoded once, not once per consumer.</li>
+ *       size and modification time, so the file is decoded once, not once per consumer.
+ *       {@link #preload} warms that cache off the main thread before a restore needs it.</li>
  *   <li><b>Backups.</b> A capture never destroys the previous baseline: the last
  *       {@value #BACKUPS} snapshots are rotated to {@code snapshot.bin.bak1..N}.</li>
  *   <li><b>Block entities.</b> Container contents, loot tables and signs are captured next to the
@@ -65,7 +68,7 @@ public final class ArenaSnapshotStore {
     private final Path arenaRoot;
     private final Logger logger;
     private final BlockEntityRegistry blockEntities;
-    private final Map<String, Cached> cache = new HashMap<>();
+    private final Map<String, Cached> cache = new ConcurrentHashMap<>();
     private ArenaIntegrity integrity;
     private ArenaProtection protection;
 
@@ -170,6 +173,35 @@ public final class ArenaSnapshotStore {
             if (primaryFailure instanceof IOException io) throw io;
             throw (RuntimeException) primaryFailure;
         }
+    }
+
+    /**
+     * Best-effort warm-up: reads and decodes the map's snapshot off the main thread and fills the
+     * decode cache, so a later {@link #load} is a cache hit. Never throws: a missing, corrupt or
+     * oversized file leaves the cache untouched and {@link #load} then behaves exactly as if no
+     * preload had happened. Safe to call repeatedly; duplicate preloads may decode twice and the
+     * cache accepts whichever finishes last (a stale entry is re-validated by size and mtime).
+     *
+     * @return the background task, completed when the cache is warm or the attempt gave up
+     */
+    public CompletableFuture<Void> preload(String mapId) {
+        return CompletableFuture.runAsync(() -> {
+            try {
+                Path file = snapshotPath(mapId);
+                if (!Files.isRegularFile(file)) return;
+                long size = Files.size(file);
+                long modified = Files.getLastModifiedTime(file).toMillis();
+                Cached cached = cache.get(mapId);
+                if (cached != null && cached.size() == size && cached.modified() == modified
+                        && cached.snapshot().get() != null) {
+                    return;
+                }
+                ArenaSnapshot decoded = decodeFile(file);
+                cache.put(mapId, new Cached(size, modified, new SoftReference<>(decoded)));
+            } catch (IOException | RuntimeException e) {
+                logger.log(Level.FINE, "Arena snapshot preload failed for map '" + mapId + "'", e);
+            }
+        });
     }
 
     /** Size-checked decode of one snapshot file; refuses oversized files before reading them. */

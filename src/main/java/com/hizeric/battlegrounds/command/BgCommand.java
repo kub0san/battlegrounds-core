@@ -385,6 +385,7 @@ public final class BgCommand implements BasicCommand, Listener {
         // Capture loads every arena chunk; tag furniture afterwards so entities in chunks
         // that were unloaded at command time are visible.
         ArenaSnapshot captured = snapshotStore.capture(arenaStore.activeMapId(), region);
+        snapshotStore.preload(arenaStore.activeMapId()); // the save dropped the cached decode
         EntitySweeper.tagFurniture(region);
         EntitySweeper.sweep(region);
         arenaStatus.invalidate();
