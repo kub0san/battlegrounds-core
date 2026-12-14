@@ -51,7 +51,6 @@ import java.util.logging.Logger;
  */
 public final class ArenaSnapshotStore {
 
-    public static final String DEFAULT_MAP_ID = ArenaMapIds.DEFAULT_MAP_ID;
     /** Refuse a snapshot larger than this before any byte is read into memory. */
     public static final long MAX_SNAPSHOT_BYTES = 64L * 1024L * 1024L;
     /** Reject a capture selection larger than this before loading any chunk. */

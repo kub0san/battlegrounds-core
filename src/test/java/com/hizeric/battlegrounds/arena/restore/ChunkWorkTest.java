@@ -47,25 +47,25 @@ class ChunkWorkTest {
         first.close();
 
         assertEquals(List.of("+chunk"), events);
-        assertTrue(ledger.holds("chunk"));
         second.close();
         assertEquals(List.of("+chunk", "-chunk"), events);
-        assertEquals(0, ledger.heldCount());
     }
 
     @Test
     void failedReleaseStaysTrackedForRetry() {
         boolean[] fail = {true};
+        List<String> events = new ArrayList<>();
         ChunkWork.TicketLedger<String> ledger = new ChunkWork.TicketLedger<>(k -> { }, k -> {
             if (fail[0]) throw new IllegalStateException("boom");
+            events.add("-" + k);
         });
         ledger.acquire("chunk");
 
         assertEquals(List.of("chunk"), ledger.releaseAll());
-        assertEquals(1, ledger.heldCount());
+        assertEquals(List.of(), events);
 
         fail[0] = false;
         assertEquals(List.of(), ledger.releaseAll());
-        assertEquals(0, ledger.heldCount());
+        assertEquals(List.of("-chunk"), events);
     }
 }

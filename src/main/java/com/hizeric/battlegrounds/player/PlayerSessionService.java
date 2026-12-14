@@ -1,7 +1,6 @@
 package com.hizeric.battlegrounds.player;
 
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
-import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
@@ -270,18 +269,6 @@ public final class PlayerSessionService {
     /** True when the startup scan of the recovery directory completed. */
     public synchronized boolean isRecoveryScanComplete() {
         return recoveryScanComplete;
-    }
-
-    /** Restores every currently online player who has a preserved snapshot (shutdown path). */
-    public synchronized void restoreAllOnline() {
-        for (UUID uuid : Set.copyOf(snapshots.keySet())) {
-            Player player = Bukkit.getPlayer(uuid);
-            if (player != null) restore(player);
-        }
-    }
-
-    public synchronized int pendingCount() {
-        return snapshots.size();
     }
 
     // ------------------------------------------------------------------ capture / apply

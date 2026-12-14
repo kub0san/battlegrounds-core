@@ -113,7 +113,8 @@ class BgCommandTest {
         harness.service.round().restoreFailed();
         harness.world.getBlockAt(1, 64, 1).setType(org.bukkit.Material.STONE);
         var regen = com.hizeric.battlegrounds.arena.ArenaRegeneration.start(
-                harness.plugin, tempDir.resolve("battleground").toFile(), null);
+                harness.plugin, tempDir.resolve("battleground").toFile(),
+                com.hizeric.battlegrounds.arena.ArenaConfig.defaults(), java.util.List.of());
         var cmd = new BgCommand(harness.plugin, harness.service, harness.store, harness.snapshots,
                 harness.settings, harness.protection, harness.status, regen,
                 new com.hizeric.battlegrounds.gui.GuiService(harness.plugin, harness.service,
@@ -322,7 +323,8 @@ class BgCommandTest {
     void captureConfirmRefusedWhileRunning() {
         harness.player.setOp(true);
         var regen = com.hizeric.battlegrounds.arena.ArenaRegeneration.start(
-                harness.plugin, tempDir.resolve("battleground").toFile(), null);
+                harness.plugin, tempDir.resolve("battleground").toFile(),
+                com.hizeric.battlegrounds.arena.ArenaConfig.defaults(), java.util.List.of());
         var cmd = new BgCommand(harness.plugin, harness.service, harness.store, harness.snapshots,
                 harness.settings, harness.protection, harness.status, regen,
                 new com.hizeric.battlegrounds.gui.GuiService(harness.plugin, harness.service,

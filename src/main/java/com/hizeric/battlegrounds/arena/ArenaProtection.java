@@ -130,10 +130,6 @@ public final class ArenaProtection implements Listener {
                 : snapshot::isSolidAt;
     }
 
-    public void clearPlayerPlaced() {
-        playerPlaced.clear();
-    }
-
     /**
      * Freezes arena mutations for the whole restore/verification window. Deliberately independent
      * of the protection toggle and the admin bypass. Main thread only.

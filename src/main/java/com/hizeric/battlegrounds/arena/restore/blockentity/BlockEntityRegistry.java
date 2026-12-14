@@ -54,15 +54,6 @@ public final class BlockEntityRegistry {
         return null;
     }
 
-    /** True when at least one handler would capture this state. */
-    public boolean handles(BlockState state) {
-        if (state == null) return false;
-        for (BlockEntityHandler handler : handlers) {
-            if (handler.supports(state)) return true;
-        }
-        return false;
-    }
-
     /** Serialized payload for the state, or {@code null} when no handler supports it. */
     public byte[] capture(BlockState state) throws IOException {
         List<BlockEntityHandler> active = state == null ? List.of() : supporting(state);

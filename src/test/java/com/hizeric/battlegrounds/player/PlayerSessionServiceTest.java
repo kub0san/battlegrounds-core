@@ -533,21 +533,4 @@ class PlayerSessionServiceTest {
         assertTrue(sessions.hasSnapshot(player.getUniqueId()));
     }
 
-    @Test
-    void restoreAllOnlineRestoresEveryCapturedPlayer() {
-        PlayerMock first = server.addPlayer();
-        PlayerMock second = server.addPlayer();
-        first.getInventory().setItem(0, new ItemStack(Material.DIAMOND));
-        second.getInventory().setItem(0, new ItemStack(Material.EMERALD));
-        sessions.capture(first);
-        sessions.capture(second);
-        giveKit(first);
-        giveKit(second);
-
-        sessions.restoreAllOnline();
-
-        assertEquals(Material.DIAMOND, first.getInventory().getItem(0).getType());
-        assertEquals(Material.EMERALD, second.getInventory().getItem(0).getType());
-        assertEquals(0, sessions.pendingCount());
-    }
 }

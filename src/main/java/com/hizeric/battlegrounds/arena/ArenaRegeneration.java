@@ -7,7 +7,6 @@ import com.hizeric.battlegrounds.arena.restore.SectionWriter;
 import com.hizeric.battlegrounds.arena.restore.blockentity.BlockEntityRegistry;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshot;
 import com.hizeric.battlegrounds.arena.snapshot.ArenaSnapshotStore;
-import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -65,16 +64,9 @@ public final class ArenaRegeneration {
 
     /**
      * @param battlegroundFolder the plugin's {@code battleground} data folder (holds arena.yml)
-     * @param arena              the {@code arena} configuration section, or null for defaults
+     * @param config             the already-built arena tuning
+     * @param warnings           loader notes to log, one per line
      */
-    public static ArenaRegeneration start(JavaPlugin plugin, File battlegroundFolder, ConfigurationSection arena) {
-        Logger logger = plugin.getLogger();
-        List<String> warnings = new ArrayList<>();
-        ArenaConfig config = ArenaConfigLoader.load(arena, warnings);
-        return start(plugin, battlegroundFolder, config, warnings);
-    }
-
-    /** Like {@link #start(JavaPlugin, File, ConfigurationSection)} but with an already-built config. */
     public static ArenaRegeneration start(JavaPlugin plugin, File battlegroundFolder, ArenaConfig config,
                                           List<String> warnings) {
         Logger logger = plugin.getLogger();

@@ -71,14 +71,6 @@ public final class ChunkWork {
         public void recordChunk() {
             chunks++;
         }
-
-        public int blocksThisTick() {
-            return blocks;
-        }
-
-        public int chunksThisTick() {
-            return chunks;
-        }
     }
 
     /** Keyed, reference-counted tickets. Each acquire returns a lease that releases exactly its share. */
@@ -108,10 +100,6 @@ public final class ChunkWork {
             return lease;
         }
 
-        public void release(Lease lease) {
-            if (lease != null) lease.close();
-        }
-
         /** Closes every open lease, attempting each one. Returns keys whose release failed. */
         public List<K> releaseAll() {
             List<K> failed = new ArrayList<>();
@@ -123,14 +111,6 @@ public final class ChunkWork {
                 }
             }
             return failed;
-        }
-
-        public int heldCount() {
-            return openLeases.size();
-        }
-
-        public boolean holds(K key) {
-            return refCounts.getOrDefault(key, 0) > 0;
         }
 
         private void close(TicketLease lease) {

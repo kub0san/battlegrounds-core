@@ -225,6 +225,19 @@ class FfaModeTest {
     }
 
     @Test
+    void disableRestoresEveryOnlineCapturedPlayer() {
+        PlayerMock late = harness.server.addPlayer();
+        late.getInventory().setItem(0, new ItemStack(Material.EMERALD));
+        harness.service.join(late);
+        assertEquals(Material.IRON_SWORD, late.getInventory().getItem(0).getType());
+
+        harness.mode.onDisable();
+
+        assertEquals(Material.EMERALD, late.getInventory().getItem(0).getType());
+        assertFalse(harness.sessions.hasSnapshot(late.getUniqueId()));
+    }
+
+    @Test
     void corruptSnapshotQuarantinesThePlayerOnJoin() throws Exception {
         Path dir = tempDir.resolve("corrupt-sessions");
         Files.createDirectories(dir);

@@ -67,6 +67,7 @@ public record PluginSettings(
         return hub == null ? null : hub.clone();
     }
 
+    /** Test seam: a copy pointed at a different hub world; production reads the hub from config. */
     public PluginSettings withHub(Location hub) {
         return new PluginSettings(roundDurationSeconds, roundWarningSeconds, pauseWhenEmpty,
                 protectionEnabled, restoreMsPerTick, restoreBlocksPerTick, restoreChunksPerTick, hub,

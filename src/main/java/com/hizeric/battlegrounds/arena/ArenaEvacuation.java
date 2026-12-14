@@ -9,8 +9,6 @@ import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.logging.Logger;
 
 /**
@@ -22,9 +20,6 @@ import java.util.logging.Logger;
  * over liquid or a hazard) are tried. Riders are dismounted and passengers ejected first, because a
  * mounted player cannot be teleported. Returns true only when no online player remains
  * horizontally inside the region afterwards.</p>
- *
- * <p>{@link #evacuate} teleports synchronously; {@link #evacuateAsync} uses
- * {@code teleportAsync}, which does not stall the tick when a destination chunk is not loaded.</p>
  */
 public final class ArenaEvacuation {
 
@@ -45,36 +40,6 @@ public final class ArenaEvacuation {
             }
         }
         return success;
-    }
-
-    /** Completes (on the main thread under Paper) with true only if everyone is out afterwards. */
-    public static CompletableFuture<Boolean> evacuateAsync(ArenaRegion region, Location hub, Logger logger) {
-        if (region == null) return CompletableFuture.completedFuture(true);
-        List<Player> inside = new ArrayList<>();
-        List<CompletableFuture<Boolean>> moves = new ArrayList<>();
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (!region.containsHorizontal(player.getLocation())) continue;
-            inside.add(player);
-            Location destination = safeDestination(region, hub, player.getWorld());
-            if (destination == null) {
-                warn(logger, player);
-                moves.add(CompletableFuture.completedFuture(false));
-                continue;
-            }
-            release(player);
-            moves.add(player.teleportAsync(destination).exceptionally(error -> false));
-        }
-        return CompletableFuture.allOf(moves.toArray(new CompletableFuture[0])).thenApply(ignored -> {
-            boolean success = true;
-            for (int i = 0; i < inside.size(); i++) {
-                Player player = inside.get(i);
-                if (!moves.get(i).join() || (player.isOnline() && region.containsHorizontal(player.getLocation()))) {
-                    success = false;
-                    warn(logger, player);
-                }
-            }
-            return success;
-        });
     }
 
     private static void warn(Logger logger, Player player) {
