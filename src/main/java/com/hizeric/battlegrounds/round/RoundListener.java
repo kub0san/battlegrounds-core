@@ -51,10 +51,11 @@ public final class RoundListener implements Listener {
     @EventHandler
     public void onDeath(PlayerDeathEvent event) {
         Player victim = event.getEntity();
-        boolean respawning = rounds.onDeath(victim, killerOf(event));
-        if (respawning) {
-            // The authoritative round loadout is reapplied on respawn; world drops of it
-            // would duplicate round equipment outside the loadout's ownership.
+        boolean suppressDrops = rounds.onDeath(victim, killerOf(event));
+        if (suppressDrops) {
+            // The authoritative round loadout is reapplied on respawn, and an eliminated
+            // player's originals are restored during the death event; world drops of either
+            // would duplicate or destroy them outside the session's ownership.
             event.setKeepInventory(true);
             event.getDrops().clear();
             // XP policy: round deaths lose no progress and drop no orbs into the arena.

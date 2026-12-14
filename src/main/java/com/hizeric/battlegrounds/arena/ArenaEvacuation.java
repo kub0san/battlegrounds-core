@@ -85,7 +85,7 @@ public final class ArenaEvacuation {
     }
 
     /** A mounted player, or one carrying passengers, cannot be teleported. */
-    private static void release(Player player) {
+    public static void release(Player player) {
         if (player.isInsideVehicle()) player.leaveVehicle();
         for (Entity passenger : new ArrayList<>(player.getPassengers())) player.removePassenger(passenger);
     }

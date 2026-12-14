@@ -1,16 +1,20 @@
 package com.hizeric.battlegrounds.round;
 
+import com.hizeric.battlegrounds.arena.ArenaIntegrity;
 import com.hizeric.battlegrounds.arena.ArenaReadiness;
 import com.hizeric.battlegrounds.arena.ArenaStatus;
 import com.hizeric.battlegrounds.arena.BlockPosition;
 import com.hizeric.battlegrounds.config.PluginSettings;
 import com.hizeric.battlegrounds.kit.KitDefinition;
+import com.hizeric.battlegrounds.mode.EliminationContext;
+import com.hizeric.battlegrounds.mode.EliminationDecision;
 import com.hizeric.battlegrounds.mode.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
@@ -27,6 +31,10 @@ import org.mockbukkit.mockbukkit.entity.PlayerMock;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -899,5 +907,191 @@ class RoundServiceTest {
 
         assertEquals(RoundState.RESTORING, service.round().state());
         assertEquals(1, harness.restore.beginCount());
+    }
+
+    // -- Wave 4: integrity gate, lifecycle failures, elimination drops, exit teleports.
+
+    @Test
+    void dirtyArenaBlocksJoinAndStart() {
+        ArenaIntegrity integrity = new ArenaIntegrity(
+                tempDir.resolve("integrity"), java.util.logging.Logger.getLogger("test"));
+        integrity.markDirty("default");
+        ArenaStatus dirty = new ArenaStatus(harness.store, harness.snapshots, integrity);
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, dirty, harness.restore, harness.protection, harness.mode,
+                new RestoreProgress());
+
+        assertFalse(service.join(harness.player));
+        assertEquals(RoundState.IDLE, service.round().state());
+        assertFalse(service.startRound());
+        assertEquals(RoundState.IDLE, service.round().state());
+    }
+
+    @Test
+    void throwingModeOnClockTickEndsTheRoundOnceInsteadOfWedging() {
+        GameMode throwing = new GameMode() {
+            @Override
+            public String id() {
+                return "throwing-clock";
+            }
+
+            @Override
+            public boolean isRoundComplete(Round round) {
+                throw new IllegalStateException("clock boom");
+            }
+        };
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection, throwing,
+                new RestoreProgress());
+        assertTrue(service.join(harness.player));
+
+        CountingHandler logs = new CountingHandler();
+        harness.plugin.getLogger().addHandler(logs);
+        try {
+            service.tickClock();
+            service.tickClock();
+        } finally {
+            harness.plugin.getLogger().removeHandler(logs);
+        }
+
+        assertEquals(RoundState.RESTORING, service.round().state());
+        assertEquals(1, harness.restore.beginCount());
+        assertEquals(1, logs.count("clock tick failed"), "the failure is reported once, not per tick");
+    }
+
+    @Test
+    void throwingRoundEndCallbackLocksInsteadOfReopening() {
+        RoundService service = serviceWithThrowingRoundEnd();
+
+        assertTrue(service.join(harness.player));
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+        service.tickRestore();
+
+        assertEquals(RoundState.LOCKED, service.round().state());
+    }
+
+    @Test
+    void retryAfterRoundEndFailureReopensWhenTheRestoreSucceeds() {
+        RoundService service = serviceWithThrowingRoundEnd();
+        assertTrue(service.join(harness.player));
+        service.endRound(EndReason.ADMIN);
+        harness.restore.finish(false);
+        service.tickRestore();
+        assertEquals(RoundState.LOCKED, service.round().state());
+
+        assertTrue(service.retryRestore());
+        harness.restore.finish(false);
+        service.tickRestore();
+
+        assertEquals(RoundState.IDLE, service.round().state());
+    }
+
+    private RoundService serviceWithThrowingRoundEnd() {
+        GameMode throwing = new GameMode() {
+            @Override
+            public String id() {
+                return "throwing-end";
+            }
+
+            @Override
+            public void onRoundEnd(RoundResult result) {
+                throw new IllegalStateException("end boom");
+            }
+        };
+        return new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection, throwing,
+                new RestoreProgress());
+    }
+
+    @Test
+    void eliminatedParticipantDeathDropsNothing() {
+        GameMode eliminate = new GameMode() {
+            @Override
+            public String id() {
+                return "eliminate";
+            }
+
+            @Override
+            public EliminationDecision onElimination(Round round, EliminationContext context) {
+                return EliminationDecision.ELIMINATE;
+            }
+        };
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection, eliminate,
+                new RestoreProgress());
+        assertTrue(service.join(harness.player));
+        RoundListener listener = new RoundListener(service, harness.loadouts, harness.gui);
+        PlayerDeathEvent event = new PlayerDeathEvent(harness.player, null,
+                new ArrayList<>(List.of(new ItemStack(Material.IRON_SWORD))), 0,
+                Component.text("died"), false);
+
+        listener.onDeath(event);
+
+        assertTrue(event.getKeepInventory());
+        assertTrue(event.getDrops().isEmpty());
+        assertFalse(service.round().isParticipant(harness.player.getUniqueId()));
+    }
+
+    @Test
+    void failedJoinRollbackTeleportsOutsideTheFootprintEvenWhenHubIsInside() {
+        harness.settings.set(harness.settings.get()
+                .withHub(new Location(harness.world, 5, 65, 5)));
+        GameMode throwingJoin = new GameMode() {
+            @Override
+            public String id() {
+                return "throwing-join";
+            }
+
+            @Override
+            public void onJoin(Round round, org.bukkit.entity.Player player) {
+                throw new IllegalStateException("join boom");
+            }
+        };
+        RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                harness.snapshots, harness.status, harness.restore, harness.protection, throwingJoin,
+                new RestoreProgress());
+
+        assertFalse(service.join(harness.player));
+
+        assertFalse(service.activeRegion().containsHorizontal(harness.player.getLocation()));
+    }
+
+    @Test
+    void leavingWhileMountedReleasesTheVehicleBeforeTeleport() {
+        assertTrue(harness.service.join(harness.player));
+        org.bukkit.entity.Boat boat = harness.world.spawn(
+                new Location(harness.world, 5, 65, 5), org.bukkit.entity.Boat.class);
+        assertTrue(boat.addPassenger(harness.player));
+        org.junit.jupiter.api.Assertions.assertNotNull(harness.player.getVehicle());
+
+        harness.service.leave(harness.player);
+
+        org.junit.jupiter.api.Assertions.assertNull(harness.player.getVehicle());
+        assertEquals("hub", harness.player.getWorld().getName());
+    }
+
+    private static final class CountingHandler extends Handler {
+        private final List<LogRecord> records = new ArrayList<>();
+
+        @Override
+        public void publish(LogRecord record) {
+            records.add(record);
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+        }
+
+        long count(String needle) {
+            return records.stream()
+                    .filter(record -> record.getMessage() != null
+                            && record.getMessage().contains(needle))
+                    .count();
+        }
     }
 }
