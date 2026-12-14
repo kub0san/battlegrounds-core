@@ -1,5 +1,6 @@
 package com.hizeric.battlegrounds.config;
 
+import com.hizeric.battlegrounds.arena.ArenaConfig;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -8,6 +9,8 @@ import org.mockbukkit.mockbukkit.MockBukkit;
 import org.mockbukkit.mockbukkit.ServerMock;
 import org.mockbukkit.mockbukkit.world.WorldMock;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -48,9 +51,24 @@ class PluginSettingsTest {
         assertEquals(60, settings.roundDurationSeconds());
         assertEquals(300, settings.roundWarningSeconds());
         assertEquals(50, settings.restoreMsPerTick());
-        assertEquals(1, settings.restoreBlocksPerTick());
+        assertEquals(16, settings.restoreBlocksPerTick());
         assertEquals(1, settings.restoreChunksPerTick());
         assertEquals(1.0, settings.hub().getX());
+    }
+
+    @Test
+    void blocksPerTickBoundariesAgreeAcrossLayers() {
+        int[][] cases = {{0, 16}, {15, 16}, {16, 16}, {8192, 8192}, {100_000, 100_000}, {100_001, 100_000}};
+        for (int[] c : cases) {
+            YamlConfiguration config = new YamlConfiguration();
+            config.set("arena.restore.blocks-per-tick", c[0]);
+            int fromSettings = PluginSettings.from(config, Logger.getLogger("test")).restoreBlocksPerTick();
+            ArenaConfig raw = new ArenaConfig(5, c[0], 4, 8, 12, 2, 5, 3, 512, true, true, false);
+            List<String> warnings = new ArrayList<>();
+            int fromArena = ArenaConfig.clamped(raw, warnings).blocksPerTick();
+            assertEquals(c[1], fromSettings, "PluginSettings for input " + c[0]);
+            assertEquals(c[1], fromArena, "ArenaConfig for input " + c[0]);
+        }
     }
 
     @Test

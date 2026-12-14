@@ -252,6 +252,34 @@ class RoundServiceTest {
     }
 
     @Test
+    void reloadAppliesArenaEngineConfig() throws IOException {
+        var regen = com.hizeric.battlegrounds.arena.ArenaRegeneration.start(
+                harness.plugin, tempDir.resolve("regen").toFile(),
+                com.hizeric.battlegrounds.arena.ArenaConfig.defaults(), java.util.List.of());
+        try {
+            RoundService service = new RoundService(harness.plugin, harness.settings, harness.store,
+                    harness.snapshots, harness.status, harness.restore, harness.protection, harness.mode,
+                    new RestoreProgress(), () -> {
+                        java.util.List<String> warnings = new java.util.ArrayList<>();
+                        regen.replaceConfig(com.hizeric.battlegrounds.arena.ArenaConfigLoader.load(
+                                harness.settings.get(),
+                                harness.plugin.getConfig().getConfigurationSection("arena"), warnings));
+                    });
+            Files.writeString(harness.plugin.getDataFolder().toPath().resolve("config.yml"),
+                    "arena:\n  restore:\n    max-rounds: 9\n    blocks-per-tick: 8192\n");
+
+            assertTrue(service.reload());
+
+            // The supplier-backed live config (engine + protection) reflects the new values.
+            assertEquals(9, regen.config().maxRounds());
+            assertEquals(8192, regen.config().blocksPerTick());
+            assertEquals(8192, harness.settings.get().restoreBlocksPerTick());
+        } finally {
+            regen.shutdown();
+        }
+    }
+
+    @Test
     void protectionOverridesAreClearedAfterRestore() {
         org.bukkit.block.Block block = harness.world.getBlockAt(2, 61, 2);
         block.setType(org.bukkit.Material.AIR);

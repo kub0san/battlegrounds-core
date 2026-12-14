@@ -1,5 +1,7 @@
 package com.hizeric.battlegrounds.arena;
 
+import com.hizeric.battlegrounds.config.PluginSettings;
+
 import java.util.List;
 
 /**
@@ -32,7 +34,8 @@ public record ArenaConfig(
         ArenaConfig in = raw == null ? d : raw;
         return new ArenaConfig(
                 range("restore.ms-per-tick", in.msPerTick(), 1, 50, warnings),
-                range("restore.blocks-per-tick", in.blocksPerTick(), 16, 100_000, warnings),
+                range("restore.blocks-per-tick", in.blocksPerTick(),
+                        PluginSettings.MIN_RESTORE_BLOCKS_PER_TICK, PluginSettings.MAX_RESTORE_BLOCKS_PER_TICK, warnings),
                 range("restore.chunks-per-tick", in.chunksPerTick(), 1, 64, warnings),
                 range("restore.chunks-in-flight", in.chunksInFlight(), 1, 64, warnings),
                 range("restore.scans-in-flight", in.scansInFlight(), 1, 128, warnings),

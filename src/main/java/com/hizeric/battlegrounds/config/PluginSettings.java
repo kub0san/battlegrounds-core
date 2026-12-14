@@ -38,6 +38,10 @@ public record PluginSettings(
         boolean marketEnabled,
         Set<Material> consumables) {
 
+    /** Shared {@code arena.restore.blocks-per-tick} range; {@code ArenaConfig} clamps to the same bounds. */
+    public static final int MIN_RESTORE_BLOCKS_PER_TICK = 16;
+    public static final int MAX_RESTORE_BLOCKS_PER_TICK = 100_000;
+
     /** Materials treated as consumable counts (never arrangement items, never refilled). */
     public static final Set<Material> DEFAULT_CONSUMABLES = Set.of(
             Material.ARROW, Material.BREAD, Material.BEEF, Material.COOKED_BEEF,
@@ -80,7 +84,8 @@ public record PluginSettings(
         boolean pause = config.getBoolean("round.pause-when-empty", true);
         boolean protection = config.getBoolean("arena.protection-enabled", true);
         int ms = clamp(config, logger, "arena.restore.ms-per-tick", 5, 1, 50);
-        int blocks = clamp(config, logger, "arena.restore.blocks-per-tick", 256, 1, 4096);
+        int blocks = clamp(config, logger, "arena.restore.blocks-per-tick", 256,
+                MIN_RESTORE_BLOCKS_PER_TICK, MAX_RESTORE_BLOCKS_PER_TICK);
         int chunks = clamp(config, logger, "arena.restore.chunks-per-tick", 4, 1, 64);
 
         String worldName = config.getString("hub.world", "");

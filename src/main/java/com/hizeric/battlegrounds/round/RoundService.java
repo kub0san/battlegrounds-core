@@ -49,6 +49,7 @@ public final class RoundService {
     private final ArenaProtection protection;
     private final GameMode mode;
     private final RestoreProgress progress;
+    private final Runnable arenaConfigReload;
     private final Round round = new Round(new RoundClock());
     private final Map<UUID, Location> respawnTargets = new HashMap<>();
     /** Players being teleported into the arena by this plugin; the boundary guard exempts them. */
@@ -74,6 +75,15 @@ public final class RoundService {
                         ArenaSnapshotStore snapshotStore, ArenaStatus arenaStatus,
                         RestoreHandle restore, ArenaProtection protection, GameMode mode,
                         RestoreProgress progress) {
+        this(plugin, settings, arenaStore, snapshotStore, arenaStatus, restore, protection, mode,
+                progress, () -> { });
+    }
+
+    /** @param arenaConfigReload re-reads the arena engine/protection config on {@link #reload()} */
+    public RoundService(JavaPlugin plugin, SettingsHolder settings, ArenaStore arenaStore,
+                        ArenaSnapshotStore snapshotStore, ArenaStatus arenaStatus,
+                        RestoreHandle restore, ArenaProtection protection, GameMode mode,
+                        RestoreProgress progress, Runnable arenaConfigReload) {
         this.plugin = plugin;
         this.settings = settings;
         this.arenaStore = arenaStore;
@@ -83,6 +93,7 @@ public final class RoundService {
         this.protection = protection;
         this.mode = mode;
         this.progress = progress;
+        this.arenaConfigReload = arenaConfigReload == null ? () -> { } : arenaConfigReload;
     }
 
     public Round round() {
@@ -674,6 +685,7 @@ public final class RoundService {
         if (round.state() != RoundState.IDLE) return false;
         plugin.reloadConfig();
         settings.set(PluginSettings.from(plugin.getConfig(), plugin.getLogger()));
+        arenaConfigReload.run();
         arenaStore.load();
         arenaStatus.refresh();
         protection.reload(loadSnapshot(arenaStore.activeMapId()));
