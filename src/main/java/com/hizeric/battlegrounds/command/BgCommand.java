@@ -268,8 +268,14 @@ public final class BgCommand implements BasicCommand, Listener {
     private void capture(CommandSender sender) {
         if (!requireAdmin(sender)) return;
         RoundState state = rounds.round().state();
-        if (state != RoundState.IDLE && state != RoundState.LOCKED) {
-            msg(sender, "<red>Capture is only allowed while idle or locked.");
+        if (state != RoundState.IDLE) {
+            if (state == RoundState.LOCKED) {
+                msg(sender, "<red>The arena is locked (unverified): a plain capture would replace the "
+                        + "baseline with a half-restored world. Use <white>/bg arena capture stage force<red> "
+                        + "then <white>confirm<red> to recover deliberately.");
+            } else {
+                msg(sender, "<red>Capture is only allowed while idle.");
+            }
             return;
         }
         ArenaRegion region = arenaStore.region();
@@ -290,9 +296,6 @@ public final class BgCommand implements BasicCommand, Listener {
             } else {
                 msg(sender, "<yellow>Captured, but the snapshot does not validate (" + captured.readiness()
                         + "); protection was left unchanged.");
-            }
-            if (rounds.round().state() == RoundState.LOCKED) {
-                msg(sender, "<yellow>Run /bg restore to reconcile the arena.");
             }
         } catch (IOException | IllegalStateException e) {
             // IllegalStateException: palette overflow (>65535 states) in the snapshot store.
