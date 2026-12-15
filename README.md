@@ -1,57 +1,58 @@
 # battlegrounds-core
+A Minecraft Paper plugin for round-based battlegrounds. Think of it as a framework that runs arenas in rounds, snaps the map back to exactly how it started after each round, and adds FFA-style economy & loadout stuff on the side.
 
-A modular Minecraft battleground platform for Paper: rounds, arena management, snapshot-based map regeneration, and a free-for-all mode with a round economy.
-
-[![CI](https://github.com/kub0san/battlegrounds-core/actions/workflows/ci.yml/badge.svg)](https://github.com/kub0san/battlegrounds-core/actions/workflows/ci.yml)
-[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Java](https://img.shields.io/badge/Java-25-blue.svg)](https://adoptium.net/)
-![Minecraft: Paper 1.21.11+ (26.3 lane tested)](https://img.shields.io/badge/Minecraft-Paper%201.21.11%2B%20%2F%2026.3%20tested-blue.svg)
-
-## Overview
-
-**battlegrounds-core** is built around one idea: a battleground is a set of arenas played in rounds, where the map is put back exactly the way it started after every round.
-
-## Features
-
-- **Round lifecycle:** join, deploy, countdown, warning, round end, restore, reopen. A failed or interrupted restore locks the arena until an admin retries it.
-- **Snapshot-based arena regeneration:** capture an arena once, then reconcile it back to the snapshot at every round end and at startup with a verified, budgeted restore (compare-before-write, repair passes, generation-safe async chunk loading). Snapshots use the versioned binary codec (format v3, also reading v1/v2); block-state snapshot/restore and codec round-trip/corruption checks are covered by tests.
-- **FFA mode:** immutable base kit, respawn on death, credits per valid player kill (attributed from server damage data only), a market, a purchased-equipment loadout editor, and one owned max-health upgrade type.
-- **Crash-safe player sessions:** each participant's original inventory and player state is written to a versioned, checksummed recovery file before any kit is granted, and restored when they leave the round. Pending recovery blocks a new FFA session.
-- **Arena protection:** captured structure cannot be broken or exploded (admin bypass exists), and every block mutation inside the footprint is frozen while a restore runs.
-
-### FFA rules
-
-- Starting credits, per-kill credits, the kit, market offers and consumable materials are all in `config.yml` (`ffa.*`).
-- Consumables (food, arrows, potions, ...) are tracked as authoritative counts that only ever decrease. Buying an unrelated item, respawning or opening the editor never refills them.
-- Purchased durable equipment can only be rearranged by the editor, never created or destroyed.
-- Kills award credits only when both players are participants and the death is attributable to a player through the server's damage source.
-
-## Requirements
+---
+**Badges?** Nah, we'll keep it simple.
 
 - Java 25
-- Paper 1.21.11 or newer (see [Compatibility](#compatibility))
-- PacketEvents, declared as an optional server dependency in `paper-plugin.yml` (`required: false`, `join-classpath: true`); the plugin does not use its API and runs without it
-- Folia is NOT supported (Paper/Leaf only).
+- Paper 1.21.11 or newer (tested on 1.21.11 and 26.3)
+- Folia? Nope. Paper/Leaf only.
+- PacketEvents? Optional. The plugin doesn't use it, so it just works either way.
+- WorldEdit? Optional. If it's there, `/bg map set` uses it. If not, there's a built-in wand.
 
+---
+## The big idea
+The core loop is: join → deploy → countdown → round → end → restore map to snapshot → repeat. If a restore fails, the arena locks up and an admin has to manually retry. Everything is driven by a "capture" of the map at setup time, and then the plugin reconciles the world back to that capture after every round.
+
+---
+## Features (the good stuff)
+- **Round lifecycle** – join, deploy, countdown, warning, round end, restore, reopen. If something goes wrong during restore, the arena stays locked until an admin forces a retry.
+- **Snapshot-based map regen** – capture the arena once, then automatically snap it back at every round end and on plugin startup. The compare-before-write, repair passes, and async chunk loading are all budgeted and verified. Snapshots use a versioned binary codec (format v3, also reads v1/v2). There are checks for corruption and round-trip integrity, and tests cover the block-state restore & codec.
+- **FFA mode** – immutable base kit, respawn on death, credits per valid kill (credited from server damage data only), a market, a loadout editor, and one max‑health upgrade type.
+- **Crash‑safe player sessions** – before any kit is granted, the player's original inventory and state are written to a versioned, checksummed recovery file. When they leave the round, it's restored. If a recovery file is corrupt or missing, that player is blocked from joining until it's manually fixed.
+- **Arena protection** – the captured structure can't be broken or exploded (admin bypass exists). While a restore is running, every block mutation inside the footprint is frozen.
+
+### FFA rules (kept simple)
+- Starting credits, per‑kill credits, the kit, market offers, and consumable materials are all in `config.yml` under `ffa.*`.
+- Consumables (food, arrows, potions…) are tracked as authoritative counts that only ever decrease. Respawning or opening the editor never refills them.
+- Purchasable durable equipment can only be rearranged via the editor – never created or destroyed.
+- Kills only award credits when both players are participants and the death is attributable to a player through the server's damage source.
+
+---
+## Requirements
+- Java 25
+- Paper 1.21.11 or newer
+- Folia is NOT supported (Paper/Leaf only)
+- PacketEvents is optional (declared `required: false` in `paper-plugin.yml`; the plugin never calls its API)
+- WorldEdit is optional (same file). When present, `/bg map set` uses WorldEdit's cuboid selection. Otherwise, the built‑in wand is used.
+- InventoryFramework is shaded into the jar – no separate install needed.
+
+---
 ## Installation
+1. Build the plugin jar (see [Building from Source](#building-from-source)) or grab a release artifact, drop it in your server's `plugins/` folder, and restart.
+2. Restart the server. Folia is not supported.
 
-1. Build the plugin jar (see [Building from Source](#building-from-source)) or take a release artifact when one is published, and place it in your server's `plugins/` folder.
-2. **PacketEvents is optional.** It is declared in `paper-plugin.yml` as `required: false` (`join-classpath: true`, loaded `BEFORE` when present), and the plugin does not call its API, so it runs standalone without PacketEvents installed.
-3. **WorldEdit is optional** (`required: false` in `paper-plugin.yml`). When WorldEdit is installed, `/bg map set` uses its cuboid selection; otherwise the built-in selection wand is used instead. The InventoryFramework GUI library is shaded into the jar and needs no separate install.
-
-Restart the server with the jars in place. Folia is NOT supported (Paper/Leaf only).
-
+---
 ## Configuration
+`config.yml` (shipped in `src/main/resources/config.yml`) documents its settings inline: `round.*`, `arena.*`, `hub.*`, and the FFA sections under `ffa.*` (starting credits, credits per kill, consumables, kit, and market offers). Invalid kit/market entries are skipped with a console warning that names the exact path and value; an empty or oversized market catalogue is disabled rather than partially applied.
 
-`config.yml` (shipped in `src/main/resources/config.yml`) documents its settings inline: `round.*`, `arena.*` / `arena:` tuning, `hub.*`, and the FFA sections under `ffa.*` (starting credits, credits per kill, consumables, kit, and market offers). Invalid kit/market entries are skipped with a console warning naming the exact path and value; an empty or oversized market catalogue is disabled rather than partially applied.
+---
+## Commands & permissions
+The single `/bg` command (alias `/battleground`) is registered through Paper's Brigadier lifecycle. There's no `commands` section in `paper-plugin.yml`.
 
-## Commands & Permissions
-
-The single `/bg` command (alias `/battleground`) is registered through Paper's Brigadier lifecycle; `paper-plugin.yml` has no `commands` section. Bare `/bg` shows help.
-
-| Command | Permission | Description |
+| Command | Permission | What it does |
 |---|---|---|
-| `/bg help` | `battlegrounds.use` | Show commands |
+| `/bg help` | `battlegrounds.use` | Show the command list |
 | `/bg join` | `battlegrounds.use` | Enter the round |
 | `/bg leave` | `battlegrounds.use` | Return to the hub |
 | `/bg market` | `battlegrounds.use` | Spend round credits |
@@ -74,63 +75,49 @@ The single `/bg` command (alias `/battleground`) is registered through Paper's B
 | `/bg sethub` | `battlegrounds.admin` | Set the hub return point outside the footprint |
 | `/bg reload` | `battlegrounds.admin` | Reload config (idle arena only) |
 
-Permissions declared in `paper-plugin.yml`:
+Permissions (in `paper-plugin.yml`):
+- `battlegrounds.use` – default `true` – use battleground commands
+- `battlegrounds.admin` – default `op` – manage arenas and control rounds
 
-| Permission | Default | Description |
-|---|---|---|
-| `battlegrounds.use` | `true` | Use battleground commands |
-| `battlegrounds.admin` | `op` | Manage arenas and control rounds |
-
-### Arena setup
-
-1. `/bg map set [name]` (default name: `default`; fails if that map already exists). With no selection it hands you a wand — left-click pos1, right-click pos2 — or uses your WorldEdit cuboid selection when WorldEdit is installed. Step outside the footprint and run it again to save the region and capture the snapshot.
+---
+## Arena setup (the short version)
+1. `/bg map set [name]` (default name: `default`; fails if that map already exists). With no selection it hands you a wand – left‑click pos1, right‑click pos2 – or uses your WorldEdit cuboid selection when WorldEdit is installed. Step outside the footprint and run it again to save the region and capture the snapshot.
 2. `/bg setspawn` (inside the region) for the deploy point and `/bg sethub` for the return point, then `/bg reload`. An arena is only ready when the snapshot validates against the current region, world identity and deploy spawn.
+3. Then `/bg join` to enter a round.
 
-Legacy equivalent: `/bg pos1` + `/bg pos2`, `/bg setregion`, then `/bg map capture`.
+---
+## Building from source
+- JDK 25 locally (CI installs Temurin 25).
+- Windows: `.\gradlew.bat build` (both test lanes + jar), `.\gradlew.bat test` (Paper 1.21.11), `.\gradlew.bat paper26Test` (Paper 26.3)
+- Linux/macOS: `./gradlew build` / `./gradlew test` / `./gradlew paper26Test`
+- The shaded jar ends up in `build/libs/` as `battlegrounds-core-<version>.jar`.
 
-Then `/bg join` to enter a round.
-
-## Building from Source
-
-Requires JDK 25 (locally under `C:\Tools\Java`, Zulu 25 on Windows; CI installs Temurin 25). See [CONTRIBUTING.md](CONTRIBUTING.md) for lanes and notes.
-
-```powershell
-.\gradlew.bat build        # both test lanes plus the plugin jar
-.\gradlew.bat test         # Paper 1.21.11 lane only
-.\gradlew.bat paper26Test  # Paper 26.3 lane only
-```
-
-On Linux/macOS use `./gradlew build` / `./gradlew test` / `./gradlew paper26Test`. The shaded plugin jar is written to `build/libs/` as `battlegrounds-core-<version>.jar`.
-
+---
 ## Documentation
+Project docs live under `docs/` (dated design specs and plans under `docs/superpowers/` are historical records). Maintainer instructions are in `AGENTS.md`. Also check `CONTRIBUTING.md`, `SECURITY.md`, and `CHANGELOG.md`.
 
-Project documentation lives in place under [`docs/`](docs/) (dated design specs and plans under `docs/superpowers/` are historical records). Maintainer instructions are in [AGENTS.md](AGENTS.md). See also [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).
-
+---
 ## Compatibility
-
-- **Minecraft / Paper:** Paper 1.21.11 or newer. The descriptor declares `api-version: '1.21'`; the floor test lane compiles and tests against Paper 1.21.11 and the `paper26Test` lane against Paper 26.3. Paper 1.21.0–1.21.10 are not advertised or tested.
-- **Server software:** Folia is NOT supported (Paper/Leaf only).
-- **Java:** Java 25.
-- **PacketEvents:** optional and unused, exactly as declared in `paper-plugin.yml` (`required: false`, `join-classpath: true`); the plugin runs standalone without it, and when PacketEvents is present `join-classpath` still loads it first. WorldEdit is also optional (`required: false`) in the same file.
-- **Snapshot format:** format v3, reading v1/v2 snapshots.
+- **Minecraft/Paper:** 1.21.11 or newer. CI tests against 1.21.11 and 26.3.
+- **Server software:** Folia not supported (Paper/Leaf only).
+- **Java:** 25.
+- **PacketEvents:** optional and unused, exactly as declared in `paper-plugin.yml` (`required: false`, `join-classpath: true`). The plugin runs standalone without it.
+- **WorldEdit:** also optional in `paper-plugin.yml`. 
+- **Snapshot format:** format v3, reading v1/v2.
 
 ### Known limitations
-
-- **Block-entity coverage is handler-based and not yet test-verified per family.** Block-state snapshot/restore and the versioned snapshot codec (v3, reading v1/v2) are test-covered. The block-entity registry in code registers handler families for inventory containers, loot tables, signs, skulls, decorated pots, and brushable blocks, but there are no dedicated block-entity handler tests proving those families at runtime, so treat that coverage as implemented in code rather than verified. Block-entity or furniture state with no registered handler is not restored.
-- A snapshot kept because a player was dead is completed on their next respawn; until then that player stays recovery-blocked.
+- Block‑entity coverage is handler‑based and not yet test‑verified per family. The block‑entity registry registers handler families for inventory containers, loot tables, signs, skulls, decorated pots, and brushable blocks, but there are no dedicated runtime tests proving those families, so treat the coverage as "implemented in code" rather than verified. Block‑entity/furniture state with no registered handler is not restored.
+- A snapshot kept because a player was dead is completed on their next respawn; until then that player stays recovery‑blocked.
 - Reload is only allowed while the arena is idle.
+- Pending recovery: if a player has a preserved snapshot, joining FFA is blocked until it's restored. The file lives in `plugins/battlegrounds-core/player-snapshots/<uuid>.yml`. Corrupt files are kept, that player is blocked, and it's logged with the file path for manual recovery.
+- Locked arena: check the console, then `/bg restore`. The arena stays protected and closed until a verified restore completes.
+- Startup: the active map is always reconciled before deployment opens.
+- Shutdown: online participants get their saved pre‑round state back on disable; offline ones keep their snapshot for the next start.
 
-### Operational notes
-
-- **Pending recovery:** if a player has a preserved snapshot, joining FFA is blocked until it is restored. The file lives in `plugins/battlegrounds-core/player-snapshots/<uuid>.yml`. Corrupt files are kept, block that player, and are logged with the file path for manual recovery.
-- **Locked arena:** check the console, then `/bg restore`. The arena stays protected and closed until a verified restore completes.
-- **Startup:** the active map is always reconciled before deployment opens.
-- **Shutdown:** online participants get their saved pre-round state back on disable; offline ones keep their snapshot for the next start.
-
+---
 ## Contributing
+See `CONTRIBUTING.md`. Dependencies are proposed by Dependabot on a weekly (Monday) cadence for the Gradle and GitHub Actions ecosystems; run both test lanes after any bump.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Dependencies are proposed by Dependabot on a weekly (Monday) cadence for the Gradle and GitHub Actions ecosystems; run both test lanes after any bump.
-
+---
 ## License
-
-Licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE).
+Licensed under the GNU General Public License v3.0. See `LICENSE`.
