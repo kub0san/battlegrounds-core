@@ -17,7 +17,7 @@ repositories {
 val paperFloorApi = "io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT"
 val paper26Api = "io.papermc.paper:paper-api:26.3.build.273-stable"
 val mockBukkitFloor = "org.mockbukkit.mockbukkit:mockbukkit-v1.21:4.116.3"
-val mockBukkit26 = "org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.134.0"
+val mockBukkit26 = "org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.134.1"
 val junit = "org.junit.jupiter:junit-jupiter:6.1.3"
 
 dependencies {
